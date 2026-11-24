@@ -84,6 +84,109 @@ Next steps:
 2. **LiDAR thermal keyframes.**
 3. **Subdivision, then the texture atlas.**
 4. Per-channel (white balance) exposure, if real data needs it.
+5. **TODO: photometric correction node** (see below).
+
+### TODO: Photometric correction node
+
+Today the calibration lives only inside `~/colorize_mesh`. It is estimated from the keyframes of
+one run, used for that run's mesh, and then discarded. A standalone node should apply a **fixed**
+calibration to the live images of a camera, so that everything downstream gets corrected images.
+
+**Decisions (2026-11-24):**
+
+- standalone node with a fixed calibration, estimated offline on a training set;
+- nvblox can also correct the images itself, optionally (config setting), for setups without the
+  node;
+- the mesh an operator looks at must stay persistent: its colors must not drift, flicker or
+  change retroactively because the correction changes.
+
+**Model:** the same as `photometric_calibration.h`, applied per pixel:
+
+- color: `I_corrected = I · exp(−(c_t + f(r)))` per channel;
+- thermal: `T_corrected = T − (c_t + f(r))`;
+- `f(r) = a1 r² + a2 r⁴ + a3 r⁶`: fixed per camera and lens, from the calibration file;
+- `c_t`: exposure/offset of the current frame (see below);
+- optional for color: an inverse camera response (gamma / CRF), so the correction is done in
+  linear radiance instead of on gamma-encoded values. Also part of the calibration file.
+
+**1. Calibration on a training set (offline tool)**
+
+- Input: keyframe folder(s) of one or more training recordings plus the map (or the
+  `--map/--keyframes` offline CLI from step 1), run through `estimatePhotometricCalibration()`.
+- More recordings → better conditioned vignetting. Report the residuals and, if the training
+  data has ground truth or a gray card, the remaining error.
+- Output per camera: `<frame_id>.yaml` with `a1..a3`, optional response curve, modality, image
+  size and intrinsics (to detect a mismatch), date, training set and residuals.
+- The calibration is versioned and does not change at runtime.
+
+**2. `photometric_correction_node` (standalone)**
+
+- Subscribes `image` + `camera_info`; publishes `image_corrected` + `camera_info` (same
+  intrinsics), remapped in front of nvblox and other consumers. rgb8/bgr8, mono16 thermal,
+  32FC1.
+- Loads the calibration file at startup; refuses to start (or passes images through with a
+  warning, configurable) if the image size or camera does not match.
+- Frame exposure / offset `c_t`, chosen by a parameter:
+  1. `none`: vignetting (and response) only, for fixed-exposure cameras. Deterministic and
+     the default;
+  2. `metadata`: from the driver's exposure time and gain, `c_t = log(exposure · gain /
+     reference)` with the reference from the calibration file;
+  3. `consecutive`: robust ratio against the previous frame on matched pixels, integrated and
+     anchored to the reference.
+  - All modes refer to the **fixed reference exposure of the calibration**, never to a running
+    mean, so a surface gets the same corrected value whenever it is seen.
+  - Thermal: offsets after a flat-field correction are handled by `metadata` (FFC flag/counter
+    of the camera) or `consecutive`.
+- Sets a `photometric_corrected` marker (frame-id suffix or a parameter of the downstream nodes)
+  so the correction is never applied twice.
+- CUDA kernel per image (one exp and one multiply per pixel), optionally NITROS; uses
+  `PhotometricCorrection` from the core (already `__host__ __device__`).
+
+**3. Optional correction in nvblox**
+
+- Config per camera, e.g. `color_camera_<i>.photometric_calibration: <file>` and
+  `thermal_camera_<i>.photometric_calibration: <file>` (empty = off, the default).
+- Applied right after the image conversion (`processColorImage` / `processThermalImage`), i.e.
+  before integration and before the keyframe recorder, with the same kernel as the node.
+- Only fixed calibrations (modes `none` / `metadata`): no estimation inside nvblox, so the
+  integrated colors are reproducible.
+- Keyframes record whether they were corrected (`photometric_corrected` column in
+  `keyframes.csv`). `~/colorize_mesh` then skips the calibration for them, or estimates only a
+  residual exposure.
+
+**4. Persistent mesh for the operator**
+
+- The correction is fixed for a run: no online re-estimation of `f(r)` (it would change colors
+  that are already integrated, and new parts of the mesh would no longer match old ones).
+  Calibration updates happen offline and take effect at the next start.
+- The online mesh only changes where new observations arrive; the correction must not cause
+  global color jumps (e.g. an exposure estimate that resets).
+- The post-colored mesh must be viewable too, not only as PLY: publish it on a latched
+  (`transient_local`) topic, e.g. `~/post_colored_mesh` and `~/post_colored_thermal_mesh`,
+  after `~/colorize_mesh`, so RViz/Foxglove show it and late subscribers get it. It stays until
+  the next `~/colorize_mesh` call, which only adds or improves colors (vertices that no keyframe
+  sees keep their previous value).
+- Saved together with the map (`save_ply` / `save_map`) so it survives a restart.
+
+**Testing:**
+
+- the generator gains per-frame exposure changes (e.g. a slow sinusoid) and thermal FFC jumps;
+  training set and test set are separate recordings;
+- calibration from the training set: estimated vignetting vs. the generator's;
+- node: corrected test images vs. vignetting-free renderings;
+- benchmark: online color brightness gain ≈ 1.0 with node or nvblox correction, and a
+  stability metric: the color of fixed surface points over time (no drift between the mesh at
+  t = 10 s and t = 30 s for surfaces seen in both).
+
+**Answers (2026-11-24):**
+
+- Exposure metadata: little is available. The cameras come with an extended camera calibration
+  (a roughly fitted fisheye model); its message type is in the real-world bag. The `metadata`
+  mode therefore has low priority; `none` (fixed calibration) comes first.
+- Calibration files: added to the robot (config) once the calibration is stable; until then
+  they live with the training data.
+- Camera response: test on real data whether it is needed (compare the residuals of the
+  calibration with and without a gamma / response term).
 
 ---
 
