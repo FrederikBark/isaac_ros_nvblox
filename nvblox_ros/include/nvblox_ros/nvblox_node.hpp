@@ -53,6 +53,7 @@
 #include <nvblox_msgs/srv/file_path.hpp>
 #include <nvblox_msgs/srv/esdf_and_gradients.hpp>
 
+#include "nvblox_ros/keyframe_recorder.hpp"
 #include "nvblox_ros/layer_publishing.hpp"
 #include "nvblox_ros/conversions/image_conversions.hpp"
 #include "nvblox_ros/conversions/mesh_conversions.hpp"
@@ -139,10 +140,18 @@ public:
   void colorImageCallback(
     const sensor_msgs::msg::Image::ConstSharedPtr & color_image,
     const sensor_msgs::msg::CameraInfo::ConstSharedPtr & color_camera_info);
+  void thermalImageCallback(
+    const sensor_msgs::msg::Image::ConstSharedPtr & thermal_image,
+    const sensor_msgs::msg::CameraInfo::ConstSharedPtr & thermal_camera_info);
   void pointcloudCallback(
     int lidar_index,
     const sensor_msgs::msg::PointCloud2::ConstSharedPtr pointcloud);
 
+  /// Color the mesh from the recorded keyframes (see keyframes.* parameters) and write
+  /// post_colored_mesh.ply / post_colored_thermal_mesh.ply into the requested folder.
+  void colorizeMesh(
+    const std::shared_ptr<nvblox_msgs::srv::FilePath::Request> request,
+    std::shared_ptr<nvblox_msgs::srv::FilePath::Response> response);
   void savePly(
     const std::shared_ptr<nvblox_msgs::srv::FilePath::Request> request,
     std::shared_ptr<nvblox_msgs::srv::FilePath::Response> response);
@@ -174,6 +183,7 @@ public:
   // Process data
   virtual bool processDepthImage(const ImageTypeVariant & depth_mask_msg);
   virtual bool processColorImage(const ImageTypeVariant & color_mask_msg);
+  virtual bool processThermalImage(const ImageTypeVariant & thermal_msg);
   virtual bool processLidarPointcloud(
     const PointcloudMsg & pointcloud_msg);
 
@@ -190,6 +200,7 @@ protected:
   // Process functions for individual queues
   virtual void processDepthQueue();
   virtual void processColorQueue();
+  virtual void processThermalQueue();
   virtual void processPointcloudQueue();
   virtual void processServiceRequestTaskQueue();
   virtual void processEsdf();
@@ -324,6 +335,16 @@ protected:
     "camera_3/color",
   };
 
+  /// Thermal camera topics to listen to.
+  static constexpr std::array<const char *,
+    kMaxNumCameras> kThermalTopicBaseNames =
+  {
+    "thermal_camera_0",
+    "thermal_camera_1",
+    "thermal_camera_2",
+    "thermal_camera_3",
+  };
+
   /// Color topics to listen to.
   static constexpr std::array<const char *,
     kMaxNumCameras> kSegTopicBaseNames =
@@ -360,6 +381,10 @@ protected:
   color_camera_info_subs_;
   std::vector<std::shared_ptr<::message_filters::Subscriber<sensor_msgs::msg::Image>>>
   segmentation_image_subs_;
+  std::vector<std::shared_ptr<::message_filters::Subscriber<sensor_msgs::msg::Image>>>
+  thermal_image_subs_;
+  std::vector<std::shared_ptr<::message_filters::Subscriber<sensor_msgs::msg::CameraInfo>>>
+  thermal_camera_info_subs_;
   std::vector<std::shared_ptr<::message_filters::Subscriber<sensor_msgs::msg::CameraInfo>>>
   segmentation_camera_info_subs_;
 
@@ -382,6 +407,7 @@ protected:
   std::vector<std::shared_ptr<image_mask_exact_sync>> timesync_color_mask_;
   std::vector<std::shared_ptr<image_exact_sync>> timesync_depth_;
   std::vector<std::shared_ptr<image_exact_sync>> timesync_color_;
+  std::vector<std::shared_ptr<image_exact_sync>> timesync_thermal_;
 
 
   // Pointcloud subs (one per lidar).
@@ -442,6 +468,10 @@ protected:
 
   // Services.
   rclcpp::Service<nvblox_msgs::srv::FilePath>::SharedPtr save_ply_service_;
+  rclcpp::Service<nvblox_msgs::srv::FilePath>::SharedPtr colorize_mesh_service_;
+
+  // Records camera keyframes for post coloring (nullptr if keyframes.enable is false).
+  std::unique_ptr<KeyframeRecorder> keyframe_recorder_;
   rclcpp::Service<nvblox_msgs::srv::FilePath>::SharedPtr save_map_service_;
   rclcpp::Service<nvblox_msgs::srv::FilePath>::SharedPtr load_map_service_;
   rclcpp::Service<nvblox_msgs::srv::FilePath>::SharedPtr save_rates_service_;
@@ -465,6 +495,7 @@ protected:
   /// of the camera to the timestamp of the last image integrated from that camera.
   std::unordered_map<std::string, rclcpp::Time> integrate_depth_last_times_;
   std::unordered_map<std::string, rclcpp::Time> integrate_color_last_times_;
+  std::unordered_map<std::string, rclcpp::Time> integrate_thermal_last_times_;
   /// NOTE: Because we support multiple lidars, this maps the lidar index to the timestamp of
   /// the last pointcloud integrated from that lidar.
   std::unordered_map<int, rclcpp::Time> integrate_lidar_last_times_;
@@ -506,6 +537,7 @@ protected:
   ColorImage color_image_{MemoryType::kDevice};
   DepthImage depth_image_{MemoryType::kDevice};
   MonoImage mask_image_{MemoryType::kDevice};
+  ThermalImage thermal_image_{MemoryType::kDevice};
   Image<conversions::Rgb> rgb_image_tmp_{MemoryType::kDevice};
 
   // Object for back projecting image to a pointcloud.
@@ -530,10 +562,12 @@ protected:
   std::unique_ptr<std::list<ImageTypeVariant>> depth_image_queue_;
   std::unique_ptr<std::list<ImageTypeVariant>>
   color_image_queue_;
+  std::unique_ptr<std::list<ImageTypeVariant>> thermal_image_queue_;
 
   // Input queue names.
   static constexpr char kDepthQueueName[] = "depth_queue";
   static constexpr char kColorQueueName[] = "color_queue";
+  static constexpr char kThermalQueueName[] = "thermal_queue";
   static constexpr char kPointcloudQueueName[] = "pointcloud_queue";
   static constexpr char kFilePathServiceQueueName[] = "file_path_service_queue";
   static constexpr char kEsdfServiceQueueName[] = "esdf_service_queue";
@@ -541,6 +575,7 @@ protected:
   // Input queue mutexes.
   std::mutex depth_queue_mutex_;
   std::mutex color_queue_mutex_;
+  std::mutex thermal_queue_mutex_;
   std::mutex depth_mask_queue_mutex_;
   std::mutex color_mask_queue_mutex_;
   std::mutex pointcloud_queue_mutex_;

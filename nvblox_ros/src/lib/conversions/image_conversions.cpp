@@ -202,5 +202,26 @@ bool monoImageFromImageBufferAsync(
     image.height, image.width, mono_image, cuda_stream);
 }
 
+bool thermalImageFromImageBufferAsync(
+  const sensor_msgs::msg::Image & image, const float scale, const float offset,
+  ThermalImage * thermal_image, rclcpp::Logger logger, const CudaStream & cuda_stream)
+{
+  CHECK_NOTNULL(thermal_image);
+
+  auto read_handle = cuda_buffer_backend::from_input_buffer(image.data, cuda_stream);
+  const std::string & encoding = image.encoding;
+  if (encoding == "mono16" || encoding == "16UC1") {
+    return thermalFromDeviceAsync(
+      reinterpret_cast<const uint16_t *>(read_handle.get_ptr()), image.height,
+      image.width, scale, offset, thermal_image, cuda_stream);
+  } else if (encoding == "32FC1") {
+    return thermalFromDeviceAsync(
+      reinterpret_cast<const float *>(read_handle.get_ptr()), image.height,
+      image.width, scale, offset, thermal_image, cuda_stream);
+  }
+  RCLCPP_ERROR_STREAM(logger, "Invalid thermal image encoding: " << encoding);
+  return false;
+}
+
 }  // namespace conversions
 }  // namespace nvblox

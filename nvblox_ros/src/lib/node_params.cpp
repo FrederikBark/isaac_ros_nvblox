@@ -118,6 +118,8 @@ void initializeBaseNodeParams(
   initParam<float>(node, &params->layer_visualization_min_tsdf_weight, parameter_tree);
   initParam<float>(node, &params->layer_visualization_exclusion_height_m, parameter_tree);
   initParam<float>(node, &params->layer_visualization_exclusion_radius_m, parameter_tree);
+  initParam<float>(node, &params->layer_visualization_thermal_min, parameter_tree);
+  initParam<float>(node, &params->layer_visualization_thermal_max, parameter_tree);
   initParam<float>(node, &params->layer_streamer_bandwidth_limit_mbps, parameter_tree);
   initParam<float>(node, &params->distance_map_unknown_value_optimistic, parameter_tree);
   initParam<float>(node, &params->distance_map_unknown_value_pessimistic, parameter_tree);
@@ -148,6 +150,7 @@ void initializeNvbloxNodeParams(
 
   initParam<bool>(node, &params->publish_esdf_distance_slice, parameter_tree);
   initParam<bool>(node, &params->use_color, parameter_tree);
+  initParam<bool>(node, &params->use_thermal_camera, parameter_tree);
   initParam<bool>(node, &params->use_depth, parameter_tree);
   initParam<bool>(node, &params->use_segmentation, parameter_tree);
   initParam<bool>(node, &params->use_lidar, parameter_tree);
@@ -160,6 +163,17 @@ void initializeNvbloxNodeParams(
   initParam<bool>(node, &params->output_pessimistic_distance_map, parameter_tree);
 
   initParam<int>(node, &params->num_cameras, parameter_tree);
+  initParam<int>(node, &params->num_thermal_cameras, parameter_tree);
+  initParam<float>(node, &params->thermal_image_scale, parameter_tree);
+  initParam<float>(node, &params->thermal_image_offset, parameter_tree);
+  initParam<bool>(node, &params->keyframes_enable, parameter_tree);
+  initStringParam(node, &params->keyframes_directory, parameter_tree);
+  initParam<float>(node, &params->keyframes_min_translation_m, parameter_tree);
+  initParam<float>(node, &params->keyframes_min_rotation_deg, parameter_tree);
+  initParam<int>(node, &params->keyframes_max_count, parameter_tree);
+  initParam<float>(node, &params->post_coloring_max_view_angle_deg, parameter_tree);
+  initParam<float>(node, &params->post_coloring_weight_exponent, parameter_tree);
+  initParam<float>(node, &params->post_coloring_occlusion_tolerance_m, parameter_tree);
   initParam<int>(node, &params->lidar_width, parameter_tree);
   initParam<int>(node, &params->lidar_height, parameter_tree);
   initParam<int>(node, &params->tick_period_ms, parameter_tree);
@@ -173,6 +187,10 @@ void initializeNvbloxNodeParams(
   initParam<float>(node, &params->max_angle_above_zero_elevation_rad, parameter_tree);
   initParam<bool>(node, &params->use_lidar_motion_compensation, parameter_tree);
   initParam<bool>(node, &params->pointcloud2_timestamps_are_relative, parameter_tree);
+  initStringParam(node, &params->lidar_color_field, parameter_tree);
+  initStringParam(node, &params->lidar_thermal_field, parameter_tree);
+  initParam<float>(node, &params->lidar_thermal_scale, parameter_tree);
+  initParam<float>(node, &params->lidar_thermal_offset, parameter_tree);
 
   // Per-lidar intrinsics. The lidar_<i>.* parameters default to the global lidar_*
   // parameters, so setups where all lidars share one model only need to set num_lidars.
@@ -218,6 +236,7 @@ void initializeNvbloxNodeParams(
     parameter_tree);
   initParam<float>(node, &params->integrate_depth_rate_hz, parameter_tree);
   initParam<float>(node, &params->integrate_color_rate_hz, parameter_tree);
+  initParam<float>(node, &params->integrate_thermal_rate_hz, parameter_tree);
   initParam<float>(node, &params->integrate_lidar_rate_hz, parameter_tree);
   initParam<float>(node, &params->update_mesh_rate_hz, parameter_tree);
   initParam<float>(node, &params->update_esdf_rate_hz, parameter_tree);

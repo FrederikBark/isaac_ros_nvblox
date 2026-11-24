@@ -198,6 +198,14 @@ void declareMapperParameters(const std::string & mapper_name, rclcpp::Node * nod
     [](WeightingFunctionType default_value) {return to_string(default_value);});
   declareParameter<float>(mapper_name, kProjectiveIntegratorMaxWeightParamDesc, node);
   declareParameter<float>(mapper_name, kProjectiveTsdfIntegratorInvalidDepthDecayFactor, node);
+  declareParameter<float>(
+    mapper_name, kProjectiveAppearanceIntegratorMeasurementWeightParamDesc, node);
+  declareParameter<float>(
+    mapper_name, kProjectiveAppearanceIntegratorTruncationDistanceVoxParamDesc, node);
+  declareParameter<int>(
+    mapper_name, kProjectiveAppearanceIntegratorSphereTracingRaySubsamplingFactorParamDesc, node);
+  declareParameter<float>(
+    mapper_name, kProjectiveAppearanceIntegratorDepthSigmaVoxParamDesc, node);
   // ======= OCCUPANCY INTEGRATOR =======
   declareParameter<float>(mapper_name, kFreeRegionOccupancyProbabilityParamDesc, node);
   declareParameter<float>(mapper_name, kOccupiedRegionOccupancyProbabilityParamDesc, node);
@@ -319,6 +327,30 @@ MapperParams getMapperParamsFromROS(const std::string & mapper_name, rclcpp::Nod
     [&](
       auto value) {
       params.projective_integrator_params.projective_integrator_max_weight = value;
+    }, node);
+  // appearance (color/thermal/feature) integration
+  set_parameter<float>(
+    mapper_name, kProjectiveAppearanceIntegratorMeasurementWeightParamDesc.name,
+    [&](auto value) {
+      params.projective_integrator_params.projective_appearance_integrator_measurement_weight =
+      value;
+    }, node);
+  set_parameter<float>(
+    mapper_name, kProjectiveAppearanceIntegratorTruncationDistanceVoxParamDesc.name,
+    [&](auto value) {
+      params.projective_integrator_params.projective_appearance_integrator_truncation_distance_vox
+        = value;
+    }, node);
+  set_parameter<int>(
+    mapper_name, kProjectiveAppearanceIntegratorSphereTracingRaySubsamplingFactorParamDesc.name,
+    [&](auto value) {
+      params.projective_integrator_params.
+      projective_appearance_integrator_sphere_tracing_ray_subsampling_factor = value;
+    }, node);
+  set_parameter<float>(
+    mapper_name, kProjectiveAppearanceIntegratorDepthSigmaVoxParamDesc.name,
+    [&](auto value) {
+      params.projective_integrator_params.projective_appearance_integrator_depth_sigma_vox = value;
     }, node);
   // invalid depth decay
   set_parameter<float>(

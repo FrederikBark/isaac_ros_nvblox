@@ -141,6 +141,7 @@ add_library(${PROJECT_NAME}_lib SHARED
   src/lib/utils.cpp
   src/lib/mapper_initialization.cpp
   src/lib/nvblox_node.cpp
+  src/lib/keyframe_recorder.cpp
   src/lib/fuser_node.cpp
   src/lib/node_params.cpp
   src/lib/terminal_reading.cpp

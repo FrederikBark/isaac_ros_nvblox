@@ -17,6 +17,10 @@
 
 #include "nvblox_ros/nvblox_node.hpp"
 
+#include <filesystem>
+
+#include <nvblox/post_coloring/post_coloring.h>
+
 #include <nvblox/core/parameter_tree.h>
 #include <nvblox/geometry/bounding_boxes.h>
 #include <nvblox/io/mesh_io.h>
@@ -78,12 +82,15 @@ NvbloxNode::NvbloxNode(
   // Get parameters first (stuff below depends on parameters)
   initializeNvbloxNodeParams(this, &params_, &parameter_tree_);
   CHECK_LE(params_.num_cameras, kMaxNumCameras);
+  CHECK_LE(params_.num_thermal_cameras, kMaxNumCameras);
 
   layer_publisher_ = std::make_unique<LayerPublisher>(
     params_.mapping_type,
     params_.layer_visualization_min_tsdf_weight,
     params_.layer_visualization_exclusion_height_m,
     params_.layer_visualization_exclusion_radius_m,
+    params_.layer_visualization_thermal_min,
+    params_.layer_visualization_thermal_max,
     this);
 
   RCLCPP_INFO_STREAM(
@@ -109,6 +116,15 @@ NvbloxNode::NvbloxNode(
 
   // Initialize the MultiMapper with the underlying dynamic/static mappers.
   initializeMultiMapper();
+
+  if (params_.keyframes_enable) {
+    KeyframeRecorderParams keyframe_params;
+    keyframe_params.directory = params_.keyframes_directory.get();
+    keyframe_params.min_translation_m = params_.keyframes_min_translation_m;
+    keyframe_params.min_rotation_deg = params_.keyframes_min_rotation_deg;
+    keyframe_params.max_keyframes = params_.keyframes_max_count;
+    keyframe_recorder_ = std::make_unique<KeyframeRecorder>(keyframe_params, get_logger());
+  }
 
   // Start the processing timer last so callbacks only run after the mapper is fully ready.
   setupTimers();
@@ -216,6 +232,7 @@ void NvbloxNode::subscribeToTopics()
   // Create subscriber queues.
   depth_image_queue_ = std::make_unique<std::list<ImageTypeVariant>>();
   color_image_queue_ = std::make_unique<std::list<ImageTypeVariant>>();
+  thermal_image_queue_ = std::make_unique<std::list<ImageTypeVariant>>();
   pointcloud_queue_ = std::make_unique<std::list<PointcloudMsg>>();
   esdf_service_queue_ = std::make_unique<std::list<EsdfServiceQueuedType>>();
   file_path_service_queue_ = std::make_unique<std::list<FilePathServiceQueuedType>>();
@@ -343,6 +360,30 @@ void NvbloxNode::subscribeToTopics()
     }
   }
 
+  if (params_.use_thermal_camera) {
+    if (isStaticOccupancy(params_.mapping_type)) {
+      RCLCPP_WARN(
+        get_logger(), "Thermal images are only integrated when mapping a TSDF. Ignoring them.");
+    }
+    for (int i = 0; i < params_.num_thermal_cameras; ++i) {
+      const std::string base_name_thermal(kThermalTopicBaseNames[i]);
+      thermal_camera_info_subs_.emplace_back(
+        std::make_shared<::message_filters::Subscriber<sensor_msgs::msg::CameraInfo>>(
+          this, base_name_thermal + "/camera_info", input_qos));
+      thermal_image_subs_.emplace_back(
+        std::make_shared<::message_filters::Subscriber<sensor_msgs::msg::Image>>(
+          this, base_name_thermal + "/image", input_qos, image_sub_options));
+      timesync_thermal_.emplace_back(
+        std::make_shared<image_exact_sync>(
+          image_exact_sync(kQueueSize), *thermal_image_subs_.back(),
+          *thermal_camera_info_subs_.back()));
+      timesync_thermal_.back()->registerCallback(
+        std::bind(
+          &NvbloxNode::thermalImageCallback, this,
+          std::placeholders::_1, std::placeholders::_2));
+    }
+  }
+
   if (params_.use_lidar) {
     // Subscribe to pointclouds. One subscriber per lidar, all feeding the same queue.
     for (int i = 0; i < params_.num_lidars; ++i) {
@@ -434,6 +475,10 @@ void NvbloxNode::advertiseServices()
   save_ply_service_ = create_service<nvblox_msgs::srv::FilePath>(
     "~/save_ply",
     std::bind(&NvbloxNode::savePly, this, std::placeholders::_1, std::placeholders::_2),
+    rclcpp::ServicesQoS());
+  colorize_mesh_service_ = create_service<nvblox_msgs::srv::FilePath>(
+    "~/colorize_mesh",
+    std::bind(&NvbloxNode::colorizeMesh, this, std::placeholders::_1, std::placeholders::_2),
     rclcpp::ServicesQoS());
   save_map_service_ = create_service<nvblox_msgs::srv::FilePath>(
     "~/save_map",
@@ -545,6 +590,24 @@ void NvbloxNode::colorImageCallback(
     color_image_queue_, &color_queue_mutex_);
 }
 
+void NvbloxNode::thermalImageCallback(
+  const sensor_msgs::msg::Image::ConstSharedPtr & thermal_image,
+  const sensor_msgs::msg::CameraInfo::ConstSharedPtr & thermal_camera_info)
+{
+  timing::Timer tick_timer("ros/thermal_image_callback");
+  timing::Rates::tick("ros/thermal_image_callback");
+
+  timing::Delays::tick(
+    "ros/thermal_image_callback",
+    nvblox::Time(getTimestamp(*thermal_image).nanoseconds()),
+    nvblox::Time(now().nanoseconds()));
+
+  pushOntoQueue<ImageTypeVariant>(
+    kThermalQueueName,
+    std::make_tuple(thermal_image, thermal_camera_info),
+    thermal_image_queue_, &thermal_queue_mutex_);
+}
+
 void NvbloxNode::pointcloudCallback(
   const int lidar_index,
   const sensor_msgs::msg::PointCloud2::ConstSharedPtr pointcloud)
@@ -596,6 +659,11 @@ void NvbloxNode::tick()
   }
   if (params_.use_lidar) {
     processPointcloudQueue();
+  }
+  // Thermal images are processed after depth/LiDAR, since they are projected onto existing
+  // geometry.
+  if (params_.use_thermal_camera) {
+    processThermalQueue();
   }
 
   // Decay
@@ -723,6 +791,24 @@ void NvbloxNode::processColorQueue()
     color_image_queue_,    // NOLINT
     &color_queue_mutex_,    // NOLINT
     message_ready,          // NOLINT
+    process_image_msg);
+}
+
+void NvbloxNode::processThermalQueue()
+{
+  auto message_ready = [this](const ImageTypeVariant & variant_msg) -> bool {
+      return this->isPoseAvailable(variant_msg);
+    };
+
+  auto process_image_msg = [this](const ImageTypeVariant & msg) -> bool {
+      this->processThermalImage(msg);
+      return true;
+    };
+
+  processQueue<ImageTypeVariant>(
+    thermal_image_queue_,    // NOLINT
+    &thermal_queue_mutex_,    // NOLINT
+    message_ready,            // NOLINT
     process_image_msg);
 }
 
@@ -1247,6 +1333,12 @@ bool NvbloxNode::processColorImage(const ImageTypeVariant & color_msg)
   }
   color_convert_timer.Stop();
 
+  if (keyframe_recorder_) {
+    keyframe_recorder_->maybeRecord(
+      color_image_, T_L_C, color_camera, color_image_timestamp.nanoseconds(), color_frame,
+      *cuda_stream_);
+  }
+
   // Integrate.
   timing::Timer color_integrate_timer("ros/color/integrate");
   timing::Rates::tick("ros/color");
@@ -1264,6 +1356,79 @@ bool NvbloxNode::processColorImage(const ImageTypeVariant & color_msg)
     nvblox::Time(now().nanoseconds()));
   integrate_color_last_times_[color_frame] = color_image_timestamp;
   color_integrate_timer.Stop();
+
+  return true;
+}
+
+bool NvbloxNode::processThermalImage(const ImageTypeVariant & thermal_msg)
+{
+  timing::Timer ros_thermal_timer("ros/thermal");
+  timing::Timer transform_timer("ros/thermal/transform");
+
+  // Thermal images are queued without a mask.
+  [[maybe_unused]] auto [thermal_img_ptr, thermal_camera_info_msg, mask_img_opt,
+    mask_camera_info_opt] = decomposeImageTypeVariant(thermal_msg);
+
+  if (isStaticOccupancy(params_.mapping_type)) {
+    // No TSDF to project onto.
+    return true;
+  }
+
+  // Check if the message is too soon, and if it is discard it.
+  const std::string thermal_frame = thermal_img_ptr->header.frame_id;
+  const rclcpp::Time thermal_image_timestamp = getTimestamp(*thermal_img_ptr);
+  if (integrate_thermal_last_times_.find(thermal_frame) == integrate_thermal_last_times_.end()) {
+    integrate_thermal_last_times_[thermal_frame] = rclcpp::Time(0, 0, RCL_ROS_TIME);
+  }
+  if (!shouldProcess(
+      thermal_image_timestamp, integrate_thermal_last_times_[thermal_frame],
+      params_.integrate_thermal_rate_hz))
+  {
+    // To discard we indicate that the image was processed, without actually integrating it.
+    return true;
+  }
+  if (thermal_image_timestamp <= shape_clearing_last_time_) {
+    // Discard images older then the last shape clearing (would reintegrate cleared shapes).
+    return true;
+  }
+
+  // Get the TF for this image.
+  Transform T_L_C;
+  if (!transformer_.lookupTransformToGlobalFrame(
+      thermal_frame, thermal_image_timestamp, &T_L_C))
+  {
+    return false;
+  }
+  transform_timer.Stop();
+
+  timing::Timer thermal_convert_timer("ros/thermal/conversion");
+  const Camera thermal_camera = conversions::cameraFromMessage(*thermal_camera_info_msg);
+  if (!conversions::thermalImageFromImageBufferAsync(
+      *thermal_img_ptr, params_.thermal_image_scale.get(), params_.thermal_image_offset.get(),
+      &thermal_image_, get_logger(), *cuda_stream_))
+  {
+    RCLCPP_ERROR(get_logger(), "Failed to convert thermal image.");
+    return false;
+  }
+  thermal_convert_timer.Stop();
+
+  if (keyframe_recorder_) {
+    keyframe_recorder_->maybeRecord(
+      thermal_image_, T_L_C, thermal_camera, thermal_image_timestamp.nanoseconds(),
+      thermal_frame, *cuda_stream_);
+  }
+
+  // Integrate. Occlusion is handled by sphere tracing the TSDF.
+  timing::Timer thermal_integrate_timer("ros/thermal/integrate");
+  timing::Rates::tick("ros/thermal");
+  multi_mapper_->integrateThermal(thermal_image_, T_L_C, thermal_camera);
+
+  timing::Delays::tick(
+    "ros/thermal_image_integration",
+    nvblox::Time(thermal_image_timestamp.nanoseconds()),
+    nvblox::Time(now().nanoseconds()));
+  integrate_thermal_last_times_[thermal_frame] = thermal_image_timestamp;
+  thermal_integrate_timer.Stop();
 
   return true;
 }
@@ -1350,11 +1515,19 @@ bool NvbloxNode::processLidarPointcloud(
   const bool use_lidar_motion_compensation = params_.use_lidar_motion_compensation.get();
   const bool load_per_point_timestamps = use_lidar_motion_compensation;
 
+  // Per-point attributes (color, temperature) to integrate into the appearance layers
+  conversions::PointcloudAttributeFields attribute_fields;
+  attribute_fields.color_field = params_.lidar_color_field.get();
+  attribute_fields.thermal_field = params_.lidar_thermal_field.get();
+  attribute_fields.thermal_scale = params_.lidar_thermal_scale.get();
+  attribute_fields.thermal_offset = params_.lidar_thermal_offset.get();
+
   // Convert ROS PointCloud2 to nvblox Pointcloud
   timing::Timer lidar_conversion_timer("ros/lidar/conversion");
   Pointcloud nvblox_pointcloud(MemoryType::kDevice);
   pointcloud_converter_.pointcloudFromPointcloudMsg(pointcloud_ptr, &nvblox_pointcloud,
-      load_per_point_timestamps, params_.pointcloud2_timestamps_are_relative.get());
+      load_per_point_timestamps, params_.pointcloud2_timestamps_are_relative.get(),
+      attribute_fields);
   lidar_conversion_timer.Stop();
 
   // If LiDAR motion compensation is enabled,
@@ -1604,6 +1777,94 @@ bool ends_with(const std::string & value, const std::string & ending)
     });
 }
 
+void NvbloxNode::colorizeMesh(
+  const std::shared_ptr<nvblox_msgs::srv::FilePath::Request> request,
+  std::shared_ptr<nvblox_msgs::srv::FilePath::Response> response)
+{
+  TaskFunctionType<NvbloxNode, nvblox_msgs::srv::FilePath> request_task =
+    [](auto node, auto service_request, auto service_response) {
+      service_response->success = false;
+      if (!node->keyframe_recorder_) {
+        RCLCPP_WARN(
+          node->get_logger(),
+          "No keyframes recorded. Set keyframes.enable to true to use ~/colorize_mesh.");
+        return false;
+      }
+      node->keyframe_recorder_->flush();
+      const std::string & keyframe_directory = node->keyframe_recorder_->directory();
+      const std::string & output_directory = service_request->file_path;
+      std::filesystem::create_directories(output_directory);
+
+      MeshColorizerParams colorizer_params;
+      colorizer_params.max_view_angle_deg = node->params_.post_coloring_max_view_angle_deg;
+      colorizer_params.weight_exponent = node->params_.post_coloring_weight_exponent;
+      colorizer_params.occlusion_tolerance_m = node->params_.post_coloring_occlusion_tolerance_m;
+
+      const TsdfLayer & tsdf_layer = node->static_mapper_->tsdf_layer();
+      const float truncation_distance_m =
+        node->static_mapper_->tsdf_integrator().get_truncation_distance_m(
+        tsdf_layer.voxel_size());
+      CudaStreamOwning cuda_stream;
+      bool success = true;
+
+      auto report = [&](const std::string & name, const PostColoringResult & result) {
+          RCLCPP_INFO_STREAM(
+            node->get_logger(), "Post colored " << name << " from " << result.num_keyframes
+                                                << " keyframes: " << result.num_observed_vertices
+                                                << " of " << result.num_vertices
+                                                << " vertices observed.");
+          if (result.num_failed_keyframes > 0) {
+            RCLCPP_WARN_STREAM(
+              node->get_logger(), result.num_failed_keyframes << " keyframes could not be read.");
+          }
+        };
+
+      // Color mesh (vertices without a keyframe keep the online color).
+      node->static_mapper_->updateColorMesh(UpdateFullLayer::kYes);
+      const std::shared_ptr<ColorMesh> color_mesh =
+        node->static_mapper_->color_mesh_layer().getMesh(cuda_stream);
+      const PostColoringResult color_result = colorizeMeshFromKeyframes(
+        keyframe_directory, tsdf_layer, truncation_distance_m, colorizer_params,
+        color_mesh.get());
+      report("color mesh", color_result);
+      success &= io::outputColorMeshToPly(
+        *color_mesh, output_directory + "/post_colored_mesh.ply");
+
+      // Thermal mesh (vertices without a keyframe keep the online temperature or NaN).
+      node->static_mapper_->updateThermalMesh(UpdateFullLayer::kYes);
+      const std::shared_ptr<ThermalMesh> thermal_mesh =
+        node->static_mapper_->thermal_mesh_layer().getMesh(cuda_stream);
+      const PostColoringResult thermal_result = colorizeMeshFromKeyframes(
+        keyframe_directory, tsdf_layer, truncation_distance_m, colorizer_params,
+        thermal_mesh.get());
+      if (thermal_result.num_keyframes > 0) {
+        report("thermal mesh", thermal_result);
+        success &= io::outputThermalMeshToPly(
+          *thermal_mesh, output_directory + "/post_colored_thermal_mesh.ply",
+          node->params_.layer_visualization_thermal_min.get(),
+          node->params_.layer_visualization_thermal_max.get());
+      }
+
+      if (success) {
+        RCLCPP_INFO_STREAM(
+          node->get_logger(), "Wrote post colored mesh(es) to " << output_directory);
+      } else {
+        RCLCPP_WARN_STREAM(
+          node->get_logger(), "Failed to write post colored mesh(es) to " << output_directory);
+      }
+      service_response->success = success;
+      return success;
+    };
+
+  auto task =
+    std::make_shared<ServiceRequestTask<NvbloxNode, nvblox_msgs::srv::FilePath>>(
+    request_task, this, request, response);
+  pushOntoQueue(
+    kFilePathServiceQueueName, task, file_path_service_queue_,
+    &esdf_service_queue_mutex_);
+  task->waitForTaskCompletion();
+}
+
 void NvbloxNode::savePly(
   const std::shared_ptr<nvblox_msgs::srv::FilePath::Request> request,
   std::shared_ptr<nvblox_msgs::srv::FilePath::Response> response)
@@ -1628,9 +1889,20 @@ void NvbloxNode::savePly(
         success &= io::outputVoxelLayerToPly(
           node->static_mapper_->esdf_layer(),
           service_request->file_path + "/ros2_esdf.ply");
+        // The mesh is only updated when it is published, so compute it here.
+        node->static_mapper_->updateColorMesh(UpdateFullLayer::kYes);
         success &= io::outputColorMeshLayerToPly(
           node->static_mapper_->color_mesh_layer(),
           service_request->file_path + "/ros2_mesh.ply");
+        // Only export the thermal mesh if any temperatures were integrated.
+        if (node->static_mapper_->thermal_layer().numBlocks() > 0) {
+          node->static_mapper_->updateThermalMesh(UpdateFullLayer::kYes);
+          success &= io::outputThermalMeshLayerToPly(
+            node->static_mapper_->thermal_mesh_layer(),
+            service_request->file_path + "/ros2_thermal_mesh.ply",
+            node->params_.layer_visualization_thermal_min.get(),
+            node->params_.layer_visualization_thermal_max.get());
+        }
         if (isDynamicMapping(node->params_.mapping_type)) {
           success &= io::outputVoxelLayerToPly(
             node->static_mapper_->freespace_layer(),

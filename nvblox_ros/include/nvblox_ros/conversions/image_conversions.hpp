@@ -123,6 +123,14 @@ bool monoImageFromImageBufferAsync(
   const sensor_msgs::msg::Image & image, MonoImage * mono_image,
   rclcpp::Logger logger, const CudaStream & cuda_stream);
 
+/// Convert a thermal image message to a device image of temperatures (in the unit given by
+/// scale/offset, nvblox uses degrees Celsius): temperature = scale * raw + offset.
+/// Supported encodings: mono16 / 16UC1 (raw counts, e.g. centi-Kelvin) and 32FC1.
+/// Invalid pixels (raw 0 for 16 bit images, non-finite, below absolute zero) are NaN.
+bool thermalImageFromImageBufferAsync(
+  const sensor_msgs::msg::Image & image, const float scale, const float offset,
+  ThermalImage * thermal_image, rclcpp::Logger logger, const CudaStream & cuda_stream);
+
 }  // namespace conversions
 }  // namespace nvblox
 

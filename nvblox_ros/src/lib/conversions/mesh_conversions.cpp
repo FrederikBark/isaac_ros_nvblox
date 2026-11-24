@@ -17,6 +17,11 @@
 
 #include "nvblox_ros/conversions/mesh_conversions.hpp"
 
+#include <algorithm>
+#include <cmath>
+
+#include <nvblox/core/colormap.h>
+
 namespace nvblox
 {
 namespace conversions
@@ -59,13 +64,18 @@ nvblox_msgs::msg::Index3D index3DMessageFromIndex3D(const Index3D & index)
   return index_msg;
 }
 
-void meshMessageFromSerializedMesh(
-  const std::shared_ptr<SerializedColorMeshLayer> serialized_mesh,
+namespace
+{
+
+template<typename SerializedMeshType, typename AppearanceToColorFunction>
+void meshMessageFromSerializedMeshImpl(
+  const SerializedMeshType & serialized_mesh,
   const rclcpp::Time & timestamp, const std::string & frame_name,
   const float mesh_layer_block_size, const bool resend_full_mesh,
+  const AppearanceToColorFunction & appearance_to_color,
   nvblox_msgs::msg::Mesh * mesh_msg)
 {
-  const size_t num_blocks = serialized_mesh->block_indices.size();
+  const size_t num_blocks = serialized_mesh.block_indices.size();
 
   // Clear the previous map in case we are resending the full map.
   mesh_msg->clear = resend_full_mesh;
@@ -75,32 +85,77 @@ void meshMessageFromSerializedMesh(
   mesh_msg->block_indices.resize(num_blocks);
   mesh_msg->blocks.resize(num_blocks);
 
+  CHECK(serialized_mesh.vertex_appearances.size() == serialized_mesh.vertices.size());
+
   // Create one marker per mesh block
   for (size_t i_block = 0; i_block < num_blocks; ++i_block) {
-    const int num_vertices = serialized_mesh->getNumVerticesInBlock(i_block);
-    const int num_triangle_indices = serialized_mesh->getNumTriangleIndicesInBlock(i_block);
+    const int num_vertices = serialized_mesh.getNumVerticesInBlock(i_block);
+    const int num_triangle_indices = serialized_mesh.getNumTriangleIndicesInBlock(i_block);
 
     mesh_msg->block_indices[i_block] =
-      index3DMessageFromIndex3D(serialized_mesh->block_indices[i_block]);
+      index3DMessageFromIndex3D(serialized_mesh.block_indices[i_block]);
 
     mesh_msg->blocks[i_block].vertices.resize(num_vertices);
     mesh_msg->blocks[i_block].colors.resize(num_vertices);
     mesh_msg->blocks[i_block].triangles.resize(num_triangle_indices);
 
-    CHECK(serialized_mesh->vertex_appearances.size() == serialized_mesh->vertices.size());
-
     for (size_t i_vert = 0; i_vert < static_cast<size_t>(num_vertices); ++i_vert) {
       mesh_msg->blocks[i_block].vertices[i_vert] =
-        point32MessageFromVector(serialized_mesh->getVertex(i_block, i_vert));
+        point32MessageFromVector(serialized_mesh.getVertex(i_block, i_vert));
       mesh_msg->blocks[i_block].colors[i_vert] =
-        colorMessageFromColor(serialized_mesh->getAppearance(i_block, i_vert));
+        appearance_to_color(serialized_mesh.getAppearance(i_block, i_vert));
     }
 
     for (size_t i_tri = 0; i_tri < static_cast<size_t>(num_triangle_indices); ++i_tri) {
       mesh_msg->blocks[i_block].triangles[i_tri] =
-        serialized_mesh->getTriangleIndex(i_block, i_tri);
+        serialized_mesh.getTriangleIndex(i_block, i_tri);
     }
   }
+}
+
+}  // namespace
+
+std_msgs::msg::ColorRGBA thermalColorMessage(
+  const float temperature, const float thermal_min,
+  const float thermal_max)
+{
+  std_msgs::msg::ColorRGBA color;
+  color.a = 1.F;
+  if (!std::isfinite(temperature)) {
+    color.r = 0.5F;
+    color.g = 0.5F;
+    color.b = 0.5F;
+    return color;
+  }
+  const float range = std::max(thermal_max - thermal_min, 1E-6F);
+  turboColormap((temperature - thermal_min) / range, &color.r, &color.g, &color.b);
+  return color;
+}
+
+void meshMessageFromSerializedMesh(
+  const std::shared_ptr<SerializedColorMeshLayer> serialized_mesh,
+  const rclcpp::Time & timestamp, const std::string & frame_name,
+  const float mesh_layer_block_size, const bool resend_full_mesh,
+  nvblox_msgs::msg::Mesh * mesh_msg)
+{
+  meshMessageFromSerializedMeshImpl(
+    *serialized_mesh, timestamp, frame_name, mesh_layer_block_size, resend_full_mesh,
+    colorMessageFromColor, mesh_msg);
+}
+
+void meshMessageFromSerializedMesh(
+  const std::shared_ptr<SerializedThermalMeshLayer> serialized_mesh,
+  const rclcpp::Time & timestamp, const std::string & frame_name,
+  const float mesh_layer_block_size, const bool resend_full_mesh,
+  const float thermal_min, const float thermal_max,
+  nvblox_msgs::msg::Mesh * mesh_msg)
+{
+  meshMessageFromSerializedMeshImpl(
+    *serialized_mesh, timestamp, frame_name, mesh_layer_block_size, resend_full_mesh,
+    [thermal_min, thermal_max](const ScalarArray & temperature) {
+      return thermalColorMessage(temperature[0], thermal_min, thermal_max);
+    },
+    mesh_msg);
 }
 
 void meshMessageFromBlocksToDelete(

@@ -17,6 +17,10 @@
 
 #include "nvblox_ros/conversions/image_conversions_thrust.hpp"
 
+#include <cfloat>
+#include <cmath>
+#include <type_traits>
+
 #include <thrust/device_ptr.h>
 #include <thrust/transform.h>
 
@@ -111,6 +115,53 @@ template bool rgbaFromHostAsync<Rgb>(const Rgb*, const int, const int,
 template bool rgbaFromHostAsync<Bgra>(const Bgra*, const int, const int,
                                       ColorImage*, Image<Bgra>*,
                                       const CudaStream&);
+
+// Conversion from raw thermal values to temperatures: scale * raw + offset.
+// Invalid pixels become NaN (they are skipped during integration): non-finite
+// values, temperatures below absolute zero and, for integer images, raw 0
+// (the usual "no data" value of radiometric cameras).
+template <typename T>
+struct ToTemperature {
+  float scale;
+  float offset;
+
+  __host__ __device__ ScalarArray operator()(const T& raw) const {
+    constexpr float kAbsoluteZeroCelsius = -273.15f;
+    ScalarArray temperature;
+    const float value = scale * static_cast<float>(raw) + offset;
+    const bool is_valid = (std::is_floating_point_v<T> || raw != T(0)) &&
+                          value >= kAbsoluteZeroCelsius &&
+                          fabsf(value) <= FLT_MAX;
+    temperature[0] = is_valid ? value : NAN;
+    return temperature;
+  }
+};
+
+template <typename T>
+bool thermalFromDeviceAsync(const T* ptr_device, const int height,
+                            const int width, const float scale,
+                            const float offset, ThermalImage* thermal_image,
+                            const CudaStream& cuda_stream) {
+  CHECK_NOTNULL(ptr_device);
+  CHECK_NOTNULL(thermal_image);
+  CHECK(height > 0);
+  CHECK(width > 0);
+  maybeReallocateImage(thermal_image, height, width, MemoryType::kDevice);
+
+  thrust::device_ptr<const T> thrust_ptr(ptr_device);
+  thrust::transform(thrust::cuda::par.on(cuda_stream), thrust_ptr,
+                    thrust_ptr + width * height, thermal_image->dataPtr(),
+                    ToTemperature<T>{scale, offset});
+  return true;
+}
+
+template bool thermalFromDeviceAsync<uint16_t>(const uint16_t*, const int,
+                                               const int, const float,
+                                               const float, ThermalImage*,
+                                               const CudaStream&);
+template bool thermalFromDeviceAsync<float>(const float*, const int, const int,
+                                            const float, const float,
+                                            ThermalImage*, const CudaStream&);
 
 bool depthFromFloatHostOrDeviceAsync(const float* ptr_device, const int height,
                                      const int width, DepthImage* image_out,

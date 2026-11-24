@@ -46,6 +46,16 @@ bool rgbaFromHostAsync(
   Image<T> * image_tmp,
   const CudaStream & cuda_stream);
 
+/// Convert device raw thermal values (uint16_t or float) -> device temperatures:
+/// temperature = scale * raw + offset. Invalid pixels (raw 0 for integer images,
+/// non-finite, below absolute zero) are NaN. Output image is resized if necessary.
+template<typename T>
+bool thermalFromDeviceAsync(
+  const T * ptr_device, const int height,
+  const int width, const float scale, const float offset,
+  ThermalImage * thermal_image,
+  const CudaStream & cuda_stream);
+
 /// Convert host/device float -> device depth. This is a simple mem copy
 /// Output image is resized if necessary
 bool depthFromFloatHostOrDeviceAsync(

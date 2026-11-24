@@ -104,6 +104,28 @@ private:
 
 std::array<float, 256> ColorVoxelToRgb::undo_gamma_correction_lut_;
 
+// Functor for creating an RGB message out of a thermal voxel. Temperatures (degrees Celsius, as
+// stored in the thermal layer) are mapped to the Turbo colormap between min and max. Unobserved
+// voxels are gray.
+class ThermalVoxelToRgb
+{
+public:
+  ThermalVoxelToRgb(const float thermal_min, const float thermal_max)
+  : thermal_min_(thermal_min), thermal_max_(thermal_max) {}
+
+  std_msgs::msg::ColorRGBA operator()(const ThermalVoxel & voxel) const
+  {
+    if (voxel.weight <= 0.F) {
+      return rgbFromScalar(0.5F);
+    }
+    return conversions::thermalColorMessage(voxel.temperature[0], thermal_min_, thermal_max_);
+  }
+
+private:
+  float thermal_min_;
+  float thermal_max_;
+};
+
 // Convert a voxel into an rgb consumable by PointCloud2.
 std_msgs::msg::ColorRGBA tsdfVoxelToRgb(const TsdfVoxel & voxel)
 {
@@ -542,59 +564,71 @@ void publishVoxelLayerUsingPlugin(
   publish_timer.Stop();
 }
 
+template<typename SerializedMeshType, typename MeshMessageFunction>
 void LayerPublisher::publishMesh(
-  std::shared_ptr<SerializedColorMeshLayer> serialized_mesh,
+  const SerializedMeshType & serialized_mesh,
   const std::vector<Index3D> & blocks_to_remove, const float block_size,
   const std::string & frame_id, const rclcpp::Time & timestamp,
-  const rclcpp::Logger & logger)
+  const MeshMessageFunction & mesh_message_from_serialized_mesh,
+  rclcpp::Publisher<nvblox_msgs::msg::Mesh>::SharedPtr publisher,
+  size_t * subscriber_count, const rclcpp::Logger & logger)
 {
   bool serialize_full_mesh = false;
-  size_t new_subscriber_count = mesh_publisher_->get_subscription_count();
+  size_t new_subscriber_count = publisher->get_subscription_count();
 
   // In case we have new subscribers, publish the ENTIRE map once.
   nvblox_msgs::msg::Mesh mesh_msg;
-  if (new_subscriber_count > mesh_subscriber_count_) {
-    RCLCPP_INFO(logger, "Got a new subscriber, sending entire map.");
+  if (new_subscriber_count > *subscriber_count) {
+    RCLCPP_INFO_STREAM(
+      logger, "Got a new subscriber on " << publisher->get_topic_name() <<
+        ", sending entire map.");
     serialize_full_mesh = true;
   }
-  mesh_subscriber_count_ = new_subscriber_count;
+  *subscriber_count = new_subscriber_count;
 
   RCLCPP_DEBUG_STREAM(
     logger, "Num of streamed mesh blocks: "
       << serialized_mesh->block_indices.size());
 
   // Publish the mesh updates.
-  if (mesh_subscriber_count_ > 0) {
+  if (*subscriber_count > 0) {
     if (!blocks_to_remove.empty()) {
       nvblox_msgs::msg::Mesh deleted_mesh_msg;
       conversions::meshMessageFromBlocksToDelete(
         blocks_to_remove, timestamp, frame_id, block_size, &deleted_mesh_msg);
-      mesh_publisher_->publish(deleted_mesh_msg);
+      publisher->publish(deleted_mesh_msg);
     }
 
     // Publish mesh blocks from serialized mesh
     if (!serialized_mesh->block_indices.empty()) {
       const bool resend_full_mesh = serialize_full_mesh;
-      conversions::meshMessageFromSerializedMesh(
-        serialized_mesh, timestamp,
-        frame_id, block_size,
-        resend_full_mesh, &mesh_msg);
-      mesh_publisher_->publish(mesh_msg);
+      mesh_message_from_serialized_mesh(
+        serialized_mesh, timestamp, frame_id, block_size, resend_full_mesh, &mesh_msg);
+      publisher->publish(mesh_msg);
     }
   }
 }
+
 LayerPublisher::LayerPublisher(
   const MappingType mapping_type,
   const float min_tsdf_weight,
   const float exclusion_height_m,
   const float exclusion_radius_m,
+  const float thermal_min,
+  const float thermal_max,
   rclcpp::Node * node)
 : min_tsdf_weight_(min_tsdf_weight),
   exclusion_height_m_(exclusion_height_m),
-  exclusion_radius_m_(exclusion_radius_m)
+  exclusion_radius_m_(exclusion_radius_m),
+  thermal_min_(thermal_min),
+  thermal_max_(thermal_max)
 {
   // Mesh publishers
   mesh_publisher_ = node->create_publisher<nvblox_msgs::msg::Mesh>("~/mesh", 1);
+  if (!isStaticOccupancy(mapping_type)) {
+    // Mesh colored by the thermal layer.
+    thermal_mesh_publisher_ = node->create_publisher<nvblox_msgs::msg::Mesh>("~/thermal_mesh", 1);
+  }
 
   // Layer publishers
   if (!isStaticOccupancy(mapping_type)) {
@@ -612,6 +646,15 @@ LayerPublisher::LayerPublisher(
   color_layer_publisher_marker_ =
     node->create_publisher<visualization_msgs::msg::Marker>(
     "~/color_layer_marker", 1);
+  if (!isStaticOccupancy(mapping_type)) {
+    // The thermal layer is only integrated when mapping a TSDF.
+    thermal_layer_publisher_plugin_ =
+      node->create_publisher<nvblox_msgs::msg::VoxelBlockLayer>(
+      "~/thermal_layer", 1);
+    thermal_layer_publisher_marker_ =
+      node->create_publisher<visualization_msgs::msg::Marker>(
+      "~/thermal_layer_marker", 1);
+  }
 
 
   if (isDynamicMapping(mapping_type)) {
@@ -645,6 +688,12 @@ LayerTypeBitMask LayerPublisher::getLayersToStreamBitMask()
     mask |= LayerType::kColor;
   }
 
+  if (hasSubscriber(thermal_layer_publisher_plugin_) ||
+    hasSubscriber(thermal_layer_publisher_marker_))
+  {
+    mask |= LayerType::kThermal;
+  }
+
   if (hasSubscriber(tsdf_layer_publisher_plugin_) ||
     hasSubscriber(tsdf_layer_publisher_marker_))
   {
@@ -655,6 +704,12 @@ LayerTypeBitMask LayerPublisher::getLayersToStreamBitMask()
     mask |= LayerType::kColorMesh;
   } else {
     mesh_subscriber_count_ = 0;
+  }
+
+  if (thermal_mesh_publisher_ && thermal_mesh_publisher_->get_subscription_count() > 0) {
+    mask |= LayerType::kThermalMesh;
+  } else {
+    thermal_mesh_subscriber_count_ = 0;
   }
 
   if (hasSubscriber(dynamic_occupancy_layer_publisher_plugin_) ||
@@ -687,13 +742,17 @@ void LayerPublisher::serializeAndpublishSubscribedLayers(
   if (layers_to_stream & LayerType::kColorMesh) {
     static_mapper->updateColorMesh();
   }
+  if (layers_to_stream & LayerType::kThermalMesh) {
+    static_mapper->updateThermalMesh();
+  }
 
   timing::Timer serialize_timer("ros/publish_layer/serialize");
 
-  // If we're streaming color, we also need to serialize the TSDF layer to get the geometry and the
-  // Freespace layer to exclude occupied voxels. Note that the Freespace layer is optional.
+  // If we're streaming color or thermal, we also need to serialize the TSDF layer to get the
+  // geometry and the Freespace layer to exclude occupied voxels. Note that the Freespace layer is
+  // optional.
   LayerTypeBitMask layers_to_serialize = layers_to_stream;
-  if (layers_to_serialize & LayerType::kColor) {
+  if (layers_to_serialize & LayerType::kColor || layers_to_serialize & LayerType::kThermal) {
     layers_to_serialize |= LayerType::kTsdf;
     layers_to_serialize |= LayerType::kFreespace;
   }
@@ -767,12 +826,68 @@ void LayerPublisher::serializeAndpublishSubscribedLayers(
       color_layer_publisher_marker_);
   }
 
+  if (layers_to_stream & LayerType::kThermal) {
+    timing::Timer publish_timer("ros/publish_thermal_layer");
+
+    std::optional<std::shared_ptr<const SerializedFreespaceLayer>> optional_freespace_layer =
+      kNoFreespaceLayerExclusion;
+
+    if (static_mapper->projective_layer_type() == ProjectiveLayerType::kTsdfWithFreespace) {
+      optional_freespace_layer = static_mapper->serializedFreespaceLayer();
+    }
+
+    const ThermalVoxelToRgb thermal_voxel_to_rgb(thermal_min_, thermal_max_);
+
+    publishVoxelLayerUsingPlugin<TsdfLayer, ThermalLayer>(
+      static_mapper->serializedTsdfLayer(),
+      static_mapper->serializedThermalLayer(),
+      optional_freespace_layer,
+      blocks_to_remove_static_mapper,
+      static_mapper->tsdf_layer().block_size(),
+      static_mapper->tsdf_layer().voxel_size(), frame_id, LayerType::kThermal, timestamp,
+      TsdfVoxelFilter(min_tsdf_weight_), thermal_voxel_to_rgb,
+      thermal_layer_publisher_plugin_);
+
+    publishVoxelLayerUsingMarker<TsdfLayer, ThermalLayer>(
+      static_mapper->serializedTsdfLayer(),
+      static_mapper->serializedThermalLayer(), frame_id, timestamp,
+      static_mapper->tsdf_layer().block_size(),
+      static_mapper->tsdf_layer().voxel_size(),
+      TsdfVoxelFilter(min_tsdf_weight_), thermal_voxel_to_rgb,
+      thermal_layer_publisher_marker_);
+  }
+
   if (layers_to_stream & LayerType::kColorMesh) {
     timing::Timer publish_timer("ros/publish_mesh_layer");
     publishMesh(
       static_mapper->serializedColorMeshLayer(), blocks_to_remove_static_mapper,
       static_mapper->color_mesh_layer().block_size(), frame_id, timestamp,
-      logger);
+      [](
+        const std::shared_ptr<SerializedColorMeshLayer> & serialized_mesh,
+        const rclcpp::Time & stamp, const std::string & frame, const float block_size,
+        const bool resend_full_mesh, nvblox_msgs::msg::Mesh * mesh_msg) {
+        conversions::meshMessageFromSerializedMesh(
+          serialized_mesh, stamp, frame, block_size, resend_full_mesh, mesh_msg);
+      },
+      mesh_publisher_, &mesh_subscriber_count_, logger);
+  }
+
+  if (layers_to_stream & LayerType::kThermalMesh) {
+    timing::Timer publish_timer("ros/publish_thermal_mesh_layer");
+    const float thermal_min = thermal_min_;
+    const float thermal_max = thermal_max_;
+    publishMesh(
+      static_mapper->serializedThermalMeshLayer(), blocks_to_remove_static_mapper,
+      static_mapper->thermal_mesh_layer().block_size(), frame_id, timestamp,
+      [thermal_min, thermal_max](
+        const std::shared_ptr<SerializedThermalMeshLayer> & serialized_mesh,
+        const rclcpp::Time & stamp, const std::string & frame, const float block_size,
+        const bool resend_full_mesh, nvblox_msgs::msg::Mesh * mesh_msg) {
+        conversions::meshMessageFromSerializedMesh(
+          serialized_mesh, stamp, frame, block_size, resend_full_mesh, thermal_min,
+          thermal_max, mesh_msg);
+      },
+      thermal_mesh_publisher_, &thermal_mesh_subscriber_count_, logger);
   }
 
   if (layers_to_stream & LayerType::kFreespace) {

@@ -70,10 +70,70 @@ constexpr Param<bool>::Description kUseSegmentationParamDesc{"use_segmentation",
 constexpr Param<bool>::Description kUseLidarParamDesc{
   "use_lidar", true, "Whether to integrate LiDAR scans."};
 
+constexpr Param<bool>::Description kUseThermalCameraParamDesc{
+  "use_thermal_camera", false,
+  "Whether to project thermal camera images (``thermal_camera_<i>/image`` + ``/camera_info``) "
+  "into the thermal layer. Occlusion is handled by sphere tracing the TSDF, so the geometry can "
+  "come from LiDAR or depth cameras. Alternative to per-point temperatures in the pointcloud "
+  "(``lidar_thermal_field``); both can be used together."};
+
 // ======= INPUT DATA PARAMS =======
 constexpr Param<int>::Description kNumCamerasParamDesc{
   "num_cameras", 1,
   "Number of cameras supported (number of subscribers created)"};
+
+constexpr Param<int>::Description kNumThermalCamerasParamDesc{
+  "num_thermal_cameras", 1,
+  "Number of thermal cameras supported (number of subscribers created)."};
+
+constexpr Param<float>::Description kThermalImageScaleParamDesc{
+  "thermal_image_scale", 0.01F,
+  "Scale applied to the raw thermal camera pixels: temperature_celsius = scale * raw + offset. "
+  "The default converts centi-Kelvin (mono16 / 16UC1) to Celsius. Use 1 / 0 for 32FC1 images "
+  "in Celsius."};
+
+constexpr Param<float>::Description kThermalImageOffsetParamDesc{
+  "thermal_image_offset", -273.15F,
+  "Offset applied to the raw thermal camera pixels: temperature_celsius = scale * raw + offset."};
+
+// ======= POST COLORING =======
+constexpr Param<bool>::Description kKeyframesEnableParamDesc{
+  "keyframes.enable", false,
+  "Record camera keyframes (color and thermal camera images with pose and intrinsics) for post "
+  "coloring the mesh with the ~/colorize_mesh service."};
+
+constexpr StringParam::Description kKeyframesDirectoryParamDesc{
+  "keyframes.directory", "",
+  "Directory for the keyframes. Empty: /tmp/nvblox_keyframes/<date_time>. Existing keyframes in "
+  "the directory are kept and used as well."};
+
+constexpr Param<float>::Description kKeyframesMinTranslationMParamDesc{
+  "keyframes.min_translation_m", 0.2F,
+  "An image becomes a keyframe if its camera moved at least this far (or rotated at least "
+  "keyframes.min_rotation_deg) since the last keyframe of that camera."};
+
+constexpr Param<float>::Description kKeyframesMinRotationDegParamDesc{
+  "keyframes.min_rotation_deg", 10.0F,
+  "See keyframes.min_translation_m."};
+
+constexpr Param<int>::Description kKeyframesMaxCountParamDesc{
+  "keyframes.max_count", 5000,
+  "Recording stops after this many keyframes (disk budget)."};
+
+constexpr Param<float>::Description kPostColoringMaxViewAngleDegParamDesc{
+  "post_coloring.max_view_angle_deg", 75.0F,
+  "Post coloring: views more oblique than this (angle between surface normal and the direction "
+  "to the camera) are not used."};
+
+constexpr Param<float>::Description kPostColoringWeightExponentParamDesc{
+  "post_coloring.weight_exponent", 4.0F,
+  "Post coloring: the view quality (cos(view angle) * image border falloff / distance) is raised "
+  "to this power before averaging. Large values approach 'best view only'."};
+
+constexpr Param<float>::Description kPostColoringOcclusionToleranceMParamDesc{
+  "post_coloring.occlusion_tolerance_m", 0.05F,
+  "Post coloring: a vertex counts as visible in a keyframe if it is at most this far behind the "
+  "surface rendered from the map."};
 
 constexpr Param<int>::Description kNumLidarsParamDesc{
   "num_lidars", 1,
@@ -160,6 +220,27 @@ constexpr Param<bool>::Description kUseLidarMotionCompensationParamDesc{
   "This undistorts the scan by interpolating poses for each point based on "
   "its timestamp."};
 
+constexpr StringParam::Description kLidarColorFieldParamDesc{
+  "lidar_color_field", "",
+  "Name of the packed color field (e.g. ``rgb`` or ``rgba``) in the PointCloud2 messages. "
+  "If set, per-point colors are integrated into the color layer. Empty disables it."};
+
+constexpr StringParam::Description kLidarThermalFieldParamDesc{
+  "lidar_thermal_field", "",
+  "Name of the temperature field (e.g. ``temperature``) in the PointCloud2 messages. "
+  "If set, per-point temperatures are integrated into the thermal layer. Empty disables it. "
+  "The thermal layer stores degrees Celsius; see ``lidar_thermal_scale/offset``."};
+
+constexpr Param<float>::Description kLidarThermalScaleParamDesc{
+  "lidar_thermal_scale", 0.01F,
+  "Scale applied to the raw values of ``lidar_thermal_field``: "
+  "temperature_celsius = scale * raw + offset. The default converts centi-Kelvin to Celsius."};
+
+constexpr Param<float>::Description kLidarThermalOffsetParamDesc{
+  "lidar_thermal_offset", -273.15F,
+  "Offset applied to the raw values of ``lidar_thermal_field``: "
+  "temperature_celsius = scale * raw + offset. The default converts centi-Kelvin to Celsius."};
+
 /// Maximum number of lidars supported (number of subscribers created).
 constexpr int kMaxNumLidars = 4;
 
@@ -213,6 +294,15 @@ constexpr Param<float>::Description kLayerVisualizationExclusionRadiusMParamDesc
   "layer_visualization_exclusion_radius_m", 5.f,
   "Voxels further from the robot than this value are not visualized."};
 
+constexpr Param<float>::Description kLayerVisualizationThermalMinParamDesc{
+  "layer_visualization_thermal_min", 10.F,
+  "Temperature in degrees Celsius mapped to the lowest color of the thermal layer visualization."};
+
+constexpr Param<float>::Description kLayerVisualizationThermalMaxParamDesc{
+  "layer_visualization_thermal_max", 50.F,
+  "Temperature in degrees Celsius mapped to the highest color of the thermal layer "
+  "visualization."};
+
 constexpr Param<float>::Description kMaxBackProjectionDistanceParamDesc{
   "max_back_projection_distance", 5.F,
   "The maximum depth in meters when visualizing the back-projected point cloud."};
@@ -238,6 +328,10 @@ constexpr Param<float>::Description kIntegrateDepthRateHzParamDesc{
 constexpr Param<float>::Description kIntegrateColorRateHzParamDesc{
   "integrate_color_rate_hz", 5.F,
   "The desired integration frequency of color images."};
+
+constexpr Param<float>::Description kIntegrateThermalRateHzParamDesc{
+  "integrate_thermal_rate_hz", 5.F,
+  "The desired integration frequency of thermal camera images."};
 
 constexpr Param<float>::Description kIntegrateLidarRateHzParamDesc{
   "integrate_lidar_rate_hz", 40.F,
@@ -337,6 +431,8 @@ public:
   Param<float> layer_visualization_min_tsdf_weight{kLayerVisualizationMinTsdfWeightParamDesc};
   Param<float> layer_visualization_exclusion_height_m{kLayerVisualizationExclusionHeightMParamDesc};
   Param<float> layer_visualization_exclusion_radius_m{kLayerVisualizationExclusionRadiusMParamDesc};
+  Param<float> layer_visualization_thermal_min{kLayerVisualizationThermalMinParamDesc};
+  Param<float> layer_visualization_thermal_max{kLayerVisualizationThermalMaxParamDesc};
   Param<float> layer_streamer_bandwidth_limit_mbps{kLayerStreamerBandwidthLimitMbpsParamDesc};
 
   // TODO(dtingdahl) handle enum-from-string logic more elegant so we don't need a separate member
@@ -371,6 +467,7 @@ public:
   Param<bool> use_non_equal_vertical_fov_lidar_params{kUseNonEqualVerticalFovLidarParamsParamDesc};
   Param<bool> publish_esdf_distance_slice{kPublishEsdfDistanceSliceParamDesc};
   Param<bool> use_color{kUseColorParamDesc};
+  Param<bool> use_thermal_camera{kUseThermalCameraParamDesc};
   Param<bool> use_depth{kUseDepthParamDesc};
   Param<bool> use_segmentation{kUseSegmentationParamDesc};
   Param<bool> use_lidar{kUseLidarParamDesc};
@@ -379,12 +476,27 @@ public:
   Param<bool> output_pessimistic_distance_map{kOutputPessimisticDistanceMap};
   Param<bool> use_lidar_motion_compensation{kUseLidarMotionCompensationParamDesc};
   Param<bool> pointcloud2_timestamps_are_relative{kPointcloud2TimestampsAreRelative};
+  StringParam lidar_color_field{kLidarColorFieldParamDesc};
+  StringParam lidar_thermal_field{kLidarThermalFieldParamDesc};
+  Param<float> lidar_thermal_scale{kLidarThermalScaleParamDesc};
+  Param<float> lidar_thermal_offset{kLidarThermalOffsetParamDesc};
 
   Param<int> maximum_input_queue_length{kMaximumSensorMessageQueueLengthParamDesc};
   Param<int> back_projection_subsampling{kBackProjectionSubsamplingParamDesc};
   Param<int> tick_period_ms{kTickPeriodMsParamDesc};
   Param<int> print_statistics_on_console_period_ms{kPrintStatisticsOnConsolePeriodMsParamDesc};
   Param<int> num_cameras{kNumCamerasParamDesc};
+  Param<int> num_thermal_cameras{kNumThermalCamerasParamDesc};
+  Param<float> thermal_image_scale{kThermalImageScaleParamDesc};
+  Param<float> thermal_image_offset{kThermalImageOffsetParamDesc};
+  Param<bool> keyframes_enable{kKeyframesEnableParamDesc};
+  StringParam keyframes_directory{kKeyframesDirectoryParamDesc};
+  Param<float> keyframes_min_translation_m{kKeyframesMinTranslationMParamDesc};
+  Param<float> keyframes_min_rotation_deg{kKeyframesMinRotationDegParamDesc};
+  Param<int> keyframes_max_count{kKeyframesMaxCountParamDesc};
+  Param<float> post_coloring_max_view_angle_deg{kPostColoringMaxViewAngleDegParamDesc};
+  Param<float> post_coloring_weight_exponent{kPostColoringWeightExponentParamDesc};
+  Param<float> post_coloring_occlusion_tolerance_m{kPostColoringOcclusionToleranceMParamDesc};
   Param<int> num_lidars{kNumLidarsParamDesc};
   Param<int> lidar_width{kLidarWidthParamDesc};
   Param<int> lidar_height{kLidarHeightParamDesc};
@@ -405,6 +517,7 @@ public:
     kGroundPlaneVisualizationSideLengthParamDesc};
   Param<float> integrate_depth_rate_hz{kIntegrateDepthRateHzParamDesc};
   Param<float> integrate_color_rate_hz{kIntegrateColorRateHzParamDesc};
+  Param<float> integrate_thermal_rate_hz{kIntegrateThermalRateHzParamDesc};
   Param<float> integrate_lidar_rate_hz{kIntegrateLidarRateHzParamDesc};
   Param<float> update_mesh_rate_hz{kUpdateMeshRateHzParamDesc};
   Param<float> update_esdf_rate_hz{kUpdateEsdfRateHzParamDesc};

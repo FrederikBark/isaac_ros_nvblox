@@ -69,7 +69,7 @@ void testParamSize(const int expected_param_size, const int actual_param_size)
 }
 
 TEST(BaseNodeParams, initialize) {
-  constexpr size_t kExpectedParamSize = 480;
+  constexpr size_t kExpectedParamSize = 544;
   testParamSize(kExpectedParamSize, sizeof(BaseNodeParams));
 
   auto node = std::make_shared<rclcpp::Node>("node", rclcpp::NodeOptions());
@@ -83,6 +83,8 @@ TEST(BaseNodeParams, initialize) {
   testParam<float>(node.get(), params.layer_visualization_min_tsdf_weight);
   testParam<float>(node.get(), params.layer_visualization_exclusion_height_m);
   testParam<float>(node.get(), params.layer_visualization_exclusion_radius_m);
+  testParam<float>(node.get(), params.layer_visualization_thermal_min);
+  testParam<float>(node.get(), params.layer_visualization_thermal_max);
   testParam<float>(node.get(), params.layer_streamer_bandwidth_limit_mbps);
 
   testStringParam(node.get(), params.esdf_mode_str);
@@ -92,7 +94,7 @@ TEST(BaseNodeParams, initialize) {
 }
 
 TEST(NvbloxNodeParams, initialize) {
-  constexpr size_t kExpectedParamSize = 2184;
+  constexpr size_t kExpectedParamSize = 2864;
   testParamSize(kExpectedParamSize, sizeof(NvbloxNodeParams));
 
   auto node = std::make_shared<rclcpp::Node>("node", rclcpp::NodeOptions());
@@ -117,6 +119,19 @@ TEST(NvbloxNodeParams, initialize) {
   testParam<bool>(node.get(), params.publish_esdf_distance_slice);
   testParam<bool>(node.get(), params.use_color);
   testParam<bool>(node.get(), params.use_lidar);
+  testParam<bool>(node.get(), params.use_thermal_camera);
+  testParam<int>(node.get(), params.num_thermal_cameras);
+  testParam<float>(node.get(), params.thermal_image_scale);
+  testParam<float>(node.get(), params.thermal_image_offset);
+  testParam<float>(node.get(), params.integrate_thermal_rate_hz);
+  testParam<bool>(node.get(), params.keyframes_enable);
+  testStringParam(node.get(), params.keyframes_directory);
+  testParam<float>(node.get(), params.keyframes_min_translation_m);
+  testParam<float>(node.get(), params.keyframes_min_rotation_deg);
+  testParam<int>(node.get(), params.keyframes_max_count);
+  testParam<float>(node.get(), params.post_coloring_max_view_angle_deg);
+  testParam<float>(node.get(), params.post_coloring_weight_exponent);
+  testParam<float>(node.get(), params.post_coloring_occlusion_tolerance_m);
   testParam<bool>(node.get(), params.layer_visualization_undo_gamma_correction);
   testParam<bool>(node.get(), params.use_segmentation);
 
@@ -135,6 +150,10 @@ TEST(NvbloxNodeParams, initialize) {
   testParam<float>(node.get(), params.max_angle_above_zero_elevation_rad);
   testParam<bool>(node.get(), params.use_lidar_motion_compensation);
   testParam<bool>(node.get(), params.pointcloud2_timestamps_are_relative);
+  testStringParam(node.get(), params.lidar_color_field);
+  testStringParam(node.get(), params.lidar_thermal_field);
+  testParam<float>(node.get(), params.lidar_thermal_scale);
+  testParam<float>(node.get(), params.lidar_thermal_offset);
   testParam<float>(node.get(), params.esdf_slice_bounds_visualization_side_length);
   testParam<float>(node.get(), params.workspace_height_bounds_visualization_side_length);
   testParam<float>(node.get(), params.integrate_depth_rate_hz);
@@ -196,7 +215,7 @@ TEST(NvbloxNodeParams, perLidarIntrinsics) {
 }
 
 TEST(FuserNodeParams, initialize) {
-  constexpr size_t kExpectedParamSize = 920;
+  constexpr size_t kExpectedParamSize = 984;
   testParamSize(kExpectedParamSize, sizeof(FuserNodeParams));
 
   auto node = std::make_shared<rclcpp::Node>("node", rclcpp::NodeOptions());

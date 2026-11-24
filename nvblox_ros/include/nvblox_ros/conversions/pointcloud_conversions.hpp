@@ -56,6 +56,23 @@ void copyDevicePointcloudToMsg(
 /// @return The maximum timestamp (scan duration) in milliseconds, or Time(0) if no timestamps
 Time getPointcloudScanDurationMs(const Pointcloud & pointcloud, const CudaStream & cuda_stream);
 
+/// Names of the PointCloud2 fields holding per-point attributes that should be
+/// loaded in addition to the points. An empty name disables the attribute.
+struct PointcloudAttributeFields
+{
+  /// Packed color field ("rgb" or "rgba", PCL convention 0xAARRGGBB stored as FLOAT32 or UINT32).
+  /// Points without a color are marked by a NaN (FLOAT32 fields) or, for "rgba", by alpha = 0.
+  std::string color_field;
+  /// Temperature field (any numeric PointField datatype). Points without a temperature are
+  /// marked by a non-finite value or a value at or below absolute zero after conversion (e.g. a
+  /// raw 0 in centi-Kelvin).
+  std::string thermal_field;
+  /// Raw thermal values are converted to degrees Celsius as: temperature = scale * raw + offset.
+  /// The defaults convert centi-Kelvin (as delivered by the thermal camera) to Celsius.
+  float thermal_scale = 0.01F;
+  float thermal_offset = -273.15F;
+};
+
 // Helper class to store all the buffers.
 class PointcloudConverter
 {
@@ -68,11 +85,14 @@ public:
     const Pointcloud & pointcloud,
     sensor_msgs::msg::PointCloud2 * pointcloud_msg);
 
-  // ROS pointcloud to internal pointcloud representation
+  // ROS pointcloud to internal pointcloud representation.
+  // Attributes listed in attribute_fields are loaded if the message contains the field. Missing
+  // fields are skipped with a warning.
   void pointcloudFromPointcloudMsg(
     const sensor_msgs::msg::PointCloud2::ConstSharedPtr & pointcloud_msg,
     Pointcloud * pointcloud, bool load_per_point_timestamps = true,
-    bool pointcloud2_timestamps_are_relative = true);
+    bool pointcloud2_timestamps_are_relative = true,
+    const PointcloudAttributeFields & attribute_fields = PointcloudAttributeFields());
 
   // This function returns true if the pointcloud passed in is consistent with
   // the LiDAR intrinsics model.
@@ -106,6 +126,14 @@ private:
   void copyTimestampsFromPointcloudMsgAsync(
     const sensor_msgs::msg::PointCloud2::ConstSharedPtr & pointcloud_msg,
     Pointcloud * pointcloud, bool pointcloud2_timestamps_are_relative);
+  /// Helper functions to copy per-point attributes. Return false if the field is missing or has
+  /// an unsupported datatype.
+  bool copyColorsFromPointcloudMsgAsync(
+    const sensor_msgs::msg::PointCloud2::ConstSharedPtr & pointcloud_msg,
+    const std::string & color_field, Pointcloud * pointcloud);
+  bool copyTemperaturesFromPointcloudMsgAsync(
+    const sensor_msgs::msg::PointCloud2::ConstSharedPtr & pointcloud_msg,
+    const PointcloudAttributeFields & attribute_fields, Pointcloud * pointcloud);
 
   std::unordered_set<Lidar, Lidar::Hash> checked_lidar_models_;
 
@@ -114,6 +142,9 @@ private:
   // Buffers
   unified_vector<Vector3f> points_host_{MemoryType::kHost};
   unified_vector<Time> timestamps_host_{MemoryType::kHost};
+  unified_vector<Color> colors_host_{MemoryType::kHost};
+  unified_vector<uint8_t> color_valid_host_{MemoryType::kHost};
+  unified_vector<float> temperatures_host_{MemoryType::kHost};
   Pointcloud pointcloud_device_{MemoryType::kDevice};
   device_vector<PclPointXYZI> pcl_pointcloud_device_;
 };

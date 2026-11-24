@@ -28,6 +28,7 @@
 #include <visualization_msgs/msg/marker.hpp>
 #include <visualization_msgs/msg/marker_array.hpp>
 
+#include <std_msgs/msg/color_rgba.hpp>
 #include <nvblox_msgs/msg/mesh.hpp>
 
 
@@ -44,6 +45,24 @@ void meshMessageFromSerializedMesh(
   const float mesh_layer_block_size,
   const bool resend_full_mesh,
   nvblox_msgs::msg::Mesh * mesh_msg);
+
+// Convert a serialized thermal mesh to a mesh message. Vertex temperatures [°C] are mapped to the
+// Turbo colormap between thermal_min and thermal_max; vertices without a temperature are gray.
+void meshMessageFromSerializedMesh(
+  const std::shared_ptr<SerializedThermalMeshLayer> serialized_mesh,
+  const rclcpp::Time & timestamp,
+  const std::string & frame_name,
+  const float mesh_layer_block_size,
+  const bool resend_full_mesh,
+  const float thermal_min,
+  const float thermal_max,
+  nvblox_msgs::msg::Mesh * mesh_msg);
+
+// Map a temperature [°C] to the Turbo colormap, with thermal_min/thermal_max mapped to the ends of
+// the colormap. Non-finite temperatures (unobserved) are gray.
+std_msgs::msg::ColorRGBA thermalColorMessage(
+  const float temperature, const float thermal_min,
+  const float thermal_max);
 
 // Convert a block_indices_to_delete vector to a mesh message (deleting from the visualization)
 void meshMessageFromBlocksToDelete(

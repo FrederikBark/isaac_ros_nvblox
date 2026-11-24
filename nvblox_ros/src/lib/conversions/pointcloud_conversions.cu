@@ -15,6 +15,10 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <cmath>
+#include <cstring>
+#include <limits>
+
 #include <thrust/device_ptr.h>
 #include <thrust/execution_policy.h>
 #include <thrust/extrema.h>
@@ -198,7 +202,8 @@ void resizeBufferWithCapacityExpansion(unified_vector<T>* buffer, int required_s
 // ROS pointcloud to internal pointcloud representation
 void PointcloudConverter::pointcloudFromPointcloudMsg(
     const sensor_msgs::msg::PointCloud2::ConstSharedPtr& pointcloud_msg,
-    Pointcloud* pointcloud, bool load_per_point_timestamps, bool pointcloud2_timestamps_are_relative) {
+    Pointcloud* pointcloud, bool load_per_point_timestamps, bool pointcloud2_timestamps_are_relative,
+    const PointcloudAttributeFields& attribute_fields) {
   CHECK_NOTNULL(pointcloud);
 
   // Copy the points from the message to the pointcloud
@@ -207,6 +212,20 @@ void PointcloudConverter::pointcloudFromPointcloudMsg(
   // Optionally copy the timestamps from the message to the pointcloud
   if (load_per_point_timestamps) {
     copyTimestampsFromPointcloudMsgAsync(pointcloud_msg, pointcloud, pointcloud2_timestamps_are_relative);
+  }
+
+  // Optionally copy per-point attributes. Attributes of a previous message must not survive.
+  pointcloud->clearAttributes();
+  if (!attribute_fields.color_field.empty() &&
+      !copyColorsFromPointcloudMsgAsync(pointcloud_msg, attribute_fields.color_field, pointcloud)) {
+    LOG_FIRST_N(WARNING, 1) << "Pointcloud has no usable color field \""
+                            << attribute_fields.color_field << "\". Skipping color integration.";
+  }
+  if (!attribute_fields.thermal_field.empty() &&
+      !copyTemperaturesFromPointcloudMsgAsync(pointcloud_msg, attribute_fields, pointcloud)) {
+    LOG_FIRST_N(WARNING, 1) << "Pointcloud has no usable thermal field \""
+                            << attribute_fields.thermal_field
+                            << "\". Skipping thermal integration.";
   }
 
   cuda_stream_->synchronize();
@@ -340,6 +359,132 @@ void PointcloudConverter::copyTimestampsFromPointcloudMsgAsync(
 
   // Copy the timestamps to the pointcloud
   pointcloud->copyTimestampsFromAsync(timestamps_host_, *cuda_stream_);
+}
+
+namespace {
+
+const sensor_msgs::msg::PointField* findField(
+    const sensor_msgs::msg::PointCloud2& pointcloud_msg, const std::string& name) {
+  for (const auto& field : pointcloud_msg.fields) {
+    if (field.name == name) {
+      return &field;
+    }
+  }
+  return nullptr;
+}
+
+}  // namespace
+
+bool PointcloudConverter::copyColorsFromPointcloudMsgAsync(
+  const sensor_msgs::msg::PointCloud2::ConstSharedPtr& pointcloud_msg,
+  const std::string& color_field, Pointcloud* pointcloud) {
+  CHECK_NOTNULL(pointcloud);
+
+  // Colors are packed into 4 bytes per point (PCL convention). The datatype is FLOAT32 or UINT32
+  // depending on the producer, the byte layout is the same.
+  const sensor_msgs::msg::PointField* field = findField(*pointcloud_msg, color_field);
+  if (field == nullptr || (field->datatype != sensor_msgs::msg::PointField::FLOAT32 &&
+                           field->datatype != sensor_msgs::msg::PointField::UINT32 &&
+                           field->datatype != sensor_msgs::msg::PointField::INT32)) {
+    return false;
+  }
+
+  const int num_points = pointcloud_msg->width * pointcloud_msg->height;
+  resizeBufferWithCapacityExpansion(&colors_host_, num_points, *cuda_stream_);
+  resizeBufferWithCapacityExpansion(&color_valid_host_, num_points, *cuda_stream_);
+
+  // Points without a color (e.g. outside the field of view of the camera that colored the
+  // pointcloud) are marked by a NaN in FLOAT32 fields or, if the field carries an alpha channel,
+  // by alpha = 0.
+  const bool is_float_field = field->datatype == sensor_msgs::msg::PointField::FLOAT32;
+  const bool has_alpha = color_field == "rgba";
+
+  // Little-endian byte order of the packed color: b, g, r, (a).
+  sensor_msgs::PointCloud2ConstIterator<uint8_t> iter_bgra(*pointcloud_msg, color_field);
+  int idx = 0;
+  for (; iter_bgra != iter_bgra.end(); ++iter_bgra) {
+    float packed_as_float;
+    std::memcpy(&packed_as_float, &iter_bgra[0], sizeof(float));
+    const bool has_color =
+      !(is_float_field && std::isnan(packed_as_float)) && !(has_alpha && iter_bgra[3] == 0);
+    colors_host_[idx] = Color(iter_bgra[2], iter_bgra[1], iter_bgra[0]);
+    color_valid_host_[idx] = has_color ? 1 : 0;
+    idx++;
+  }
+
+  pointcloud->copyColorsFromAsync(colors_host_, color_valid_host_, *cuda_stream_);
+  return true;
+}
+
+// Temperatures are stored in degrees Celsius.
+constexpr float kAbsoluteZeroCelsius = -273.15F;
+
+bool PointcloudConverter::copyTemperaturesFromPointcloudMsgAsync(
+  const sensor_msgs::msg::PointCloud2::ConstSharedPtr& pointcloud_msg,
+  const PointcloudAttributeFields& attribute_fields, Pointcloud* pointcloud) {
+  CHECK_NOTNULL(pointcloud);
+
+  const sensor_msgs::msg::PointField* field =
+      findField(*pointcloud_msg, attribute_fields.thermal_field);
+  if (field == nullptr) {
+    return false;
+  }
+
+  const int num_points = pointcloud_msg->width * pointcloud_msg->height;
+  resizeBufferWithCapacityExpansion(&temperatures_host_, num_points, *cuda_stream_);
+
+  // Lambda template to convert the raw values based on type
+  auto writeTemperaturesToHostBuffer = [&]<typename ValueType>() {
+    sensor_msgs::PointCloud2ConstIterator<ValueType> iter_value(*pointcloud_msg,
+                                                                attribute_fields.thermal_field);
+    int idx = 0;
+    for (; iter_value != iter_value.end(); ++iter_value) {
+      const float temperature =
+        attribute_fields.thermal_scale * static_cast<float>(*iter_value) +
+        attribute_fields.thermal_offset;
+      // Points without a temperature are marked by a non-finite value or a value at or below
+      // absolute zero (e.g. a raw 0 in centi-Kelvin). The thermal layer skips them (NaN).
+      const bool has_temperature =
+        std::isfinite(temperature) && temperature > kAbsoluteZeroCelsius;
+      temperatures_host_[idx] = has_temperature ?
+                                temperature :
+                                std::numeric_limits<float>::quiet_NaN();
+      idx++;
+    }
+  };
+
+  // Dispatch based on datatype
+  switch (field->datatype) {
+    case sensor_msgs::msg::PointField::INT8:
+      writeTemperaturesToHostBuffer.operator()<int8_t>();
+      break;
+    case sensor_msgs::msg::PointField::UINT8:
+      writeTemperaturesToHostBuffer.operator()<uint8_t>();
+      break;
+    case sensor_msgs::msg::PointField::INT16:
+      writeTemperaturesToHostBuffer.operator()<int16_t>();
+      break;
+    case sensor_msgs::msg::PointField::UINT16:
+      writeTemperaturesToHostBuffer.operator()<uint16_t>();
+      break;
+    case sensor_msgs::msg::PointField::INT32:
+      writeTemperaturesToHostBuffer.operator()<int32_t>();
+      break;
+    case sensor_msgs::msg::PointField::UINT32:
+      writeTemperaturesToHostBuffer.operator()<uint32_t>();
+      break;
+    case sensor_msgs::msg::PointField::FLOAT32:
+      writeTemperaturesToHostBuffer.operator()<float>();
+      break;
+    case sensor_msgs::msg::PointField::FLOAT64:
+      writeTemperaturesToHostBuffer.operator()<double>();
+      break;
+    default:
+      return false;
+  }
+
+  pointcloud->copyTemperaturesFromAsync(temperatures_host_, *cuda_stream_);
+  return true;
 }
 
 Time getPointcloudScanDurationMs(const Pointcloud& pointcloud, const CudaStream& cuda_stream) {

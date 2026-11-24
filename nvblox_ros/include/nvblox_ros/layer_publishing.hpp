@@ -43,10 +43,13 @@ public:
   ///
   /// @param mapping_type Mapping type, used to determine which topics to advertise
   /// @param min_tsdf_weight Min weight for visualized TSDF voxels
+  /// @param thermal_min Temperature [°C] mapped to the lowest color of the thermal visualization
+  /// @param thermal_max Temperature [°C] mapped to the highest color of the thermal visualization
   /// @param node ROS node
   LayerPublisher(
     const MappingType mapping_type, const float min_tsdf_weight,
-    const float exclusion_height_m, const float exclusion_radius_m, rclcpp::Node * node);
+    const float exclusion_height_m, const float exclusion_radius_m,
+    const float thermal_min, const float thermal_max, rclcpp::Node * node);
 
   /// Serialize and publish all layers that have active subscribers
   ///
@@ -66,27 +69,40 @@ private:
   /// Determine which layer should be streamed based on active subscribers
   LayerTypeBitMask getLayersToStreamBitMask();
 
-  /// Update and publish the mesh
+  /// Publish a serialized mesh layer. The full mesh is resent when a new subscriber appears.
+  /// @param mesh_message_from_serialized_mesh Converts the serialized mesh to a mesh message
+  ///                                          (decides how the vertex appearances are colored).
+  /// @param subscriber_count Last known number of subscribers of @p publisher. Updated.
+  template<typename SerializedMeshType, typename MeshMessageFunction>
   void publishMesh(
-    std::shared_ptr<SerializedColorMeshLayer> serialized_mesh,
+    const SerializedMeshType & serialized_mesh,
     const std::vector<Index3D> & blocks_to_remove,
     const float block_size, const std::string & frame_id,
-    const rclcpp::Time & timestamp, const rclcpp::Logger & logger);
+    const rclcpp::Time & timestamp,
+    const MeshMessageFunction & mesh_message_from_serialized_mesh,
+    rclcpp::Publisher<nvblox_msgs::msg::Mesh>::SharedPtr publisher,
+    size_t * subscriber_count, const rclcpp::Logger & logger);
 
   // Cache the last known number of subscribers.
   size_t mesh_subscriber_count_ = 0;
+  size_t thermal_mesh_subscriber_count_ = 0;
 
   // Params
   float min_tsdf_weight_ = 0;
   float exclusion_height_m_ = -1.0;
   float exclusion_radius_m_ = -1.0;
+  float thermal_min_ = 10.0;
+  float thermal_max_ = 50.0;
 
   // Publishers using nvblox plugin. Allows for bandwidth limitation.
   rclcpp::Publisher<nvblox_msgs::msg::Mesh>::SharedPtr mesh_publisher_;
+  rclcpp::Publisher<nvblox_msgs::msg::Mesh>::SharedPtr thermal_mesh_publisher_;
   rclcpp::Publisher<nvblox_msgs::msg::VoxelBlockLayer>::SharedPtr
     tsdf_layer_publisher_plugin_;
   rclcpp::Publisher<nvblox_msgs::msg::VoxelBlockLayer>::SharedPtr
     color_layer_publisher_plugin_;
+  rclcpp::Publisher<nvblox_msgs::msg::VoxelBlockLayer>::SharedPtr
+    thermal_layer_publisher_plugin_;
   rclcpp::Publisher<nvblox_msgs::msg::VoxelBlockLayer>::SharedPtr
     freespace_layer_publisher_plugin_;
   rclcpp::Publisher<nvblox_msgs::msg::VoxelBlockLayer>::SharedPtr
@@ -98,6 +114,8 @@ private:
     tsdf_layer_publisher_marker_;
   rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr
     color_layer_publisher_marker_;
+  rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr
+    thermal_layer_publisher_marker_;
   rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr
     freespace_layer_publisher_marker_;
   rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr
