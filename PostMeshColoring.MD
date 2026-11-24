@@ -1,0 +1,458 @@
+# Post mesh coloring
+
+Goal:
+
+- **a)** record **keyframes** during mapping: image + pose + intrinsics + timestamp + modality
+  (camera RGB, LiDAR thermal/color attribute images, later thermal cameras).
+- **b)** **after** mapping (ROS service or offline tool), color the final mesh from those
+  keyframes instead of from the voxel color layer. Visibility is decided by a depth test, and the
+  best views are chosen by view angle, distance, sharpness and exposure.
+- **c)** output sharp per-vertex colors first. Later output a UV texture atlas
+  (OBJ+MTL+PNG, later glTF). The same pipeline handles scalar modalities (temperature from
+  `ThermalLayer` / LiDAR points).
+
+Paths below are relative to `src/isaac_ros_nvblox/`; `core/` is short for
+`nvblox_ros/nvblox_core/nvblox/`. Line numbers refer to the current (partly uncommitted)
+`feature/multiModalLidar` state.
+
+## Implementation status
+
+Step 1 of the implementation order is done on `feature/multiModalLidar` (uncommitted). It
+covers color **and** thermal cameras:
+
+| Part | Status |
+|---|---|
+| Keyframe store | `core/include/nvblox/post_coloring/keyframe_store.h`: `KeyframeWriter`, `readKeyframes`, `loadKeyframeImage`. `keyframes.csv` holds the pose as a 3×4 matrix, the intrinsics and the image file. Color keyframes are PNG; thermal keyframes are raw float32 in °C (NaN = invalid) |
+| `MeshColorizer<Color / ScalarArray>` | `core/include/nvblox/post_coloring/mesh_colorizer.h`, one thread per vertex and keyframe, O(vertices) memory. Details below the table |
+| Shared entry point | `colorizeMeshFromKeyframes()` (`post_coloring.h`), meant for the ROS service and a later offline tool |
+| PLY output | `io::outputColorMeshToPly(ColorMesh)` and `io::outputThermalMeshToPly(ThermalMesh)`, for merged meshes |
+| ROS recorder | `nvblox_ros/keyframe_recorder.hpp`: pose-novelty selection, a host copy, a writer thread with a bounded queue (frames are dropped with a warning when it is full), and a budget. Hooks in `processColorImage` / `processThermalImage` |
+| ROS service | `~/colorize_mesh` (`FilePath`, output folder) writes `post_colored_mesh.ply` and `post_colored_thermal_mesh.ply` |
+| Parameters | `keyframes.{enable, directory, min_translation_m, min_rotation_deg, max_count}`, `post_coloring.{max_view_angle_deg, weight_exponent, occlusion_tolerance_m}` |
+| Tests | `core/tests/test_mesh_colorizer.cpp`: a sub-voxel checkerboard (online error 77 vs. post-colored 0), occlusion, NaN pixels, and a keyframe store round trip |
+| Benchmark | `post_coloring: true` per run in `multimodal_benchmark.yaml` |
+
+`MeshColorizer` per vertex and keyframe:
+
+- **Visibility:**
+  - occlusion via sphere tracing of the final TSDF;
+  - views more oblique than `max_view_angle_deg` are rejected.
+- **Sampling:** bilinear; invalid samples (NaN) are skipped.
+- **Weighting:**
+  - quality q = cos(view angle) · border falloff / max(1 m, distance);
+  - weighted mean with weight q^`weight_exponent`.
+
+Results on the synthetic lab (5 cm voxels; color MAE gain-corrected; online → post colored):
+
+| Mode | Color edge | Thermal edge (P95) | Color / thermal coverage |
+|---|---|---|---|
+| camera | 13.99 → 8.95 | 2.44 → 1.65 °C (23.8 → 9.2) | 52.3 → 56.3 % / 36.4 → 40.1 % |
+| both | 14.59 → 8.88 | 2.58 → 1.67 °C (15.9 → 9.2) | 56.4 → 57.1 % / 40.1 → 41.1 % |
+
+- **Runtime:** post coloring takes about 1 s for 134 keyframes (39 MB on disk).
+- **Remaining issue, brightness:** the post-colored colors are about 9 % too dark. They come only
+  from the camera images, which have vignetting in the test data. In `both` mode the online mesh
+  also uses the LiDAR colors and is darker by only about 4 %. Gain-corrected, the flat color error
+  is about equal (6.5 vs. 5.8).
+  - So exposure / vignetting compensation (open questions) matters for color.
+  - Temperatures are not affected.
+
+Next steps:
+1. **Offline CLI** (`--map`, `--keyframes`, `--trajectory`). It also allows parameter sweeps on
+   recorded keyframes without remapping.
+2. **Exposure / vignetting compensation.**
+3. **LiDAR thermal keyframes.**
+4. **Subdivision, then the texture atlas.**
+
+---
+
+## 1. How mesh coloring works today
+
+```
+color image ──► NvbloxNode::colorImageCallback (nvblox_node.cpp:532) ──► color_image_queue_
+            ──► processColorQueue (nvblox_node.cpp:713)
+            ──► processColorImage (nvblox_node.cpp:1182)
+                  ├─ rate limit integrate_color_rate_hz (default 5 Hz, node_params.hpp:269)
+                  ├─ TF lookup T_L_C (nvblox_node.cpp:1217)
+                  ├─ cameraFromMessage (conversions/image_conversions.cpp:29)  ◄── K only, no distortion
+                  └─ MultiMapper::integrateColor ──► ProjectiveAppearanceIntegrator<ColorLayer>
+                        (exponential blend, measurement_weight,
+                         core/src/integrators/projective_appearance_integrator.cu:223)
+                              │   the image is discarded after integration
+                              ▼
+TSDF ──► MeshIntegrator::integrateBlocksGPU (marching cubes, welded per MeshBlock)
+     ──► MeshIntegrator::updateAppearanceGPU (core/src/mesh/mesh_integrator_appearance.cu:252)
+           └─ updateAppearanceBlockByClosestVoxel (…:59): vertex color = color of the
+              *nearest ColorVoxel* (cast to voxel index, no interpolation)
+     ──► ColorMeshLayer ──► ~/mesh topic, ~/save_ply (io::outputColorMeshLayerToPly,
+                            core/src/io/mesh_io.cpp:50)
+```
+
+LiDAR attributes (this branch): `Mapper::integrateDepth(Pointcloud)` (`core/include/nvblox/mapper/internal/impl/mapper_impl.h:85`)
+builds a spherical depth image plus aligned color / thermal images and validity masks
+(`depthAndAttributeImagesFromPointcloudGPU`, mapper_impl.h:116). These are
+`color_frame_from_pointcloud_` / `thermal_frame_from_pointcloud_` (mapper.h:976). They are
+integrated into `ColorLayer` / `ThermalLayer` and then overwritten by the next scan.
+`MeshIntegrator<ThermalVoxel>` and `ThermalMeshLayer = MeshBlockLayer<ScalarArray>`
+(`core/include/nvblox/map/common_names.h:57`) exist in the working tree. Unobserved vertices
+get NaN (`appearance_getter.h:72`).
+
+Why mesh colors are blurry:
+
+1. **Spatial resolution:** one color per voxel (e.g. 5 cm), and the vertex takes the *nearest*
+   voxel. A texture finer than the voxel size cannot be represented.
+2. **Temporal blending:** every observation is blended in with `measurement_weight`, including
+   grazing views, far views, motion-blurred frames and slightly misregistered frames. So the
+   result is an average of all views, not the best view.
+3. **Inputs are thrown away:** after integration no image is kept, so nothing can be re-done
+   later, for example with optimized poses.
+
+### Building blocks that already exist
+
+| What | Where | Usable for |
+|---|---|---|
+| `ProjectiveTextureMapper` | `core/include/nvblox/projective_texturing/projective_texture_mapper.h`, `core/src/projective_texturing/projective_texture_mapper.cu` | Per-triangle best-view UV mapping. One thread per triangle; cameras are scored by `dot(face_normal, view_dir)` (…cu:96). Occlusion is a depth test against an *aligned depth image* with `occlusion_tolerance_m` (…cu:36). |
+| `TextureAtlas` | `core/src/projective_texturing/texture_atlas.cu:49` | Concatenates **full** camera images side by side into one `ColorImage` and gives per-camera UV offset and scale. |
+| `CameraView` | `core/include/nvblox/projective_texturing/camera_view.h` | Camera + `T_C_W` + color view + depth view. Camera only. |
+| `Mesh<T>::vertex_uvs` | `core/include/nvblox/mesh/mesh.h` | UV per vertex. Filled by the mapper and cleared by `FlatMeshIntegrator` (`core/src/mesh/flat_mesh_integrator.cu:335`). |
+| `FlatMeshIntegrator` | `core/include/nvblox/mesh/flat_mesh_integrator.h` | One flat **triangle-list** mesh (unwelded, 3 vertices per triangle), as required by `mapMesh`. |
+| `nvblox_renderer` mesh shader | `core/nvblox_renderer/shaders/mesh.frag:41` | Already samples the atlas when UV ≥ 0 and falls back to vertex color otherwise. |
+| `SphereTracer::renderImageOnGPU` | `core/include/nvblox/rays/sphere_tracer.h:59` | Renders depth from the TSDF for a `Camera` pose. **Camera only, no `Lidar`.** |
+| `MeshBlockLayer::getMesh` | `core/include/nvblox/map/layer.h:350` | Merges the welded per-block mesh into one `ColorMesh` (used by the PLY export). |
+| `io::writeToPng(ColorImage/DepthImage/MonoImage)` | `core/include/nvblox/io/image_io.h:34` | Keyframe storage. |
+| `PlyWriter` | `core/include/nvblox/io/ply_writer.h` | Writes vertices, normals, colors, triangles and a scalar `intensity` per vertex. No UVs. |
+| `Mapper::loadMap` / `saveLayerCake` | `core/include/nvblox/mapper/mapper.h:780` | Offline tool input. `ThermalLayer` is registered in map saving (`common_types_impl.h`). |
+| `RosDataLoader` / `FuserNode` | `nvblox_ros/include/nvblox_ros/rosbag_data_loader.hpp`, `fuser_node.hpp` | Offline replay from a rosbag. Could be an alternative keyframe source. |
+
+Limitations of `ProjectiveTextureMapper` for offline use:
+
+- At most 32 cameras (`kMaxProjectiveTextureCameras`, per-thread stack arrays).
+- The atlas holds whole images, so memory grows with the number of keyframes.
+- Each triangle must be visible in one view with all three vertices; there is no blending and
+  no seam handling.
+- It needs an aligned depth image for each view.
+- Views are scored only by angle; distance, blur and exposure are ignored.
+- Only camera RGB is supported (no `Lidar`, no scalar modalities).
+- It is used only by its unit test (`core/tests/test_projective_texture_mapper.cu`) and the
+  renderer; ROS does not call it.
+
+**Conclusion:** the projection, occlusion and scoring logic is a good base, but offline coloring
+needs:
+
+1. a keyframe store;
+2. a streaming, per-vertex accumulation over an arbitrary number of keyframes, so memory does
+   not grow with the keyframe count;
+3. visibility from the *final* map instead of the recorded depth;
+4. support for `Lidar` and scalar modalities.
+
+---
+
+## 2. Proposal
+
+### P1. Keyframe recorder (ROS + small core struct)
+
+**Data model** (`core/include/nvblox/post_coloring/keyframe.h`, new):
+
+```cpp
+enum class KeyframeModality { kColor, kThermal };          // extendable
+struct KeyframeMeta {
+  uint64_t id; int64_t stamp_ns; std::string sensor_frame;
+  KeyframeModality modality;
+  SensorModality sensor;               // camera or lidar
+  Transform T_L_S;                     // pose at record time (scan start for LiDAR)
+  Camera camera; std::optional<Lidar> lidar;   // intrinsics
+  float sharpness; float mean_intensity;       // selection / weighting stats
+  std::string image_path, mask_path, depth_path;  // relative to the keyframe dir
+};
+```
+
+**On-disk layout** (`<keyframe_dir>/`):
+
+- `keyframes.csv`: one row per keyframe (id, stamp, frame, modality, sensor,
+  tx ty tz qx qy qz qw, intrinsics, stats, paths). It is easy to read from Python or a
+  spreadsheet; `core/include/nvblox/io/csv.h` exists.
+- `color/<id>.png`: written with `io::writeToPng(ColorImage)`. Lossless; JPEG is optional later
+  to save disk.
+- `thermal/<id>.f32` (raw float32, °C, `width*height`) and `mask/<id>.png`: for LiDAR
+  attribute images and thermal cameras.
+- `depth/<id>.f32`: optional, only when a depth image aligned to the keyframe exists (LiDAR
+  spherical depth, RGBD). It is not required for cameras (see P2).
+
+**Selection** (in `NvbloxNode`; cheap, mostly CPU):
+
+1. Pose novelty: record if Δt ≥ `min_translation_m` (0.15) **or** Δangle ≥
+   `min_rotation_deg` (10) relative to the last *recorded* keyframe of that sensor, or
+   `max_interval_s` has passed.
+2. Sharpness: variance of the Laplacian on a downscaled gray image (small CUDA kernel). Reject
+   if it is below `min_sharpness`, or keep only the sharpest frame in a short window
+   (`sharpness_window_s`, e.g. 0.5 s). The window variant is better for motion blur.
+3. Exposure: reject if more than `max_saturated_fraction` of the pixels are saturated or
+   black (color only).
+4. Budget: `max_keyframes` / `max_disk_mb`. When full, stop recording and warn. Spatial
+   thinning can come later.
+
+**Hooks:**
+
+- Camera RGB: at the end of `processColorImage` (`nvblox_node.cpp:1182`). At that point
+  `color_image_`, `T_L_C` and `color_camera` are available. Apply the same
+  `shape_clearing_last_time_` rule.
+  - Recording must not depend on `integrate_color_rate_hz`. Run the keyframe check **before**
+    the rate-limit early return at line ~1203, so a keyframe can be any incoming image.
+- LiDAR attributes: after `MultiMapper::integrateDepth(Pointcloud, …)` in
+  `processLidarPointcloud`. Add const accessors on `Mapper`:
+  `depth_frame_from_pointcloud()`, `thermal_frame_from_pointcloud()`,
+  `thermal_valid_mask_from_pointcloud()`, `color_frame_from_pointcloud()` (mapper.h ~976).
+  - Record the spherical images, `T_L_S` at scan start and the `Lidar` intrinsics. With motion
+    compensation, the image is expressed in the scan-start frame.
+- Thermal camera: once a camera-thermal input exists (`Mapper::integrateThermal` with a
+  `Camera`, mapper.h:235), the same hook as RGB.
+
+**Writing:** GPU → host copy on the node's CUDA stream, then hand off to a
+`KeyframeWriter` thread (bounded queue; frames are dropped with a warning when it is full), so
+PNG encoding never blocks the integration queues.
+
+**Parameters** (`node_params.hpp/.cpp`, prefix `keyframes.`):
+
+`enable` (false), `directory` (""), `record_color` (true), `record_lidar_thermal` (false),
+`record_lidar_color` (false), `min_translation_m`, `min_rotation_deg`, `max_interval_s`,
+`min_sharpness`, `sharpness_window_s`, `max_saturated_fraction`, `max_keyframes`.
+
+**Pose refinement hook:** store `stamp_ns` and `sensor_frame` so that the offline tool can
+replace `T_L_S` with poses from an optimized trajectory, e.g. a TUM file
+(`--trajectory traj.tum`) after loop closure. This matters because nvblox itself does not
+correct the map either; see open questions.
+
+### P2. Post-coloring core (`core/src/post_coloring/`, new)
+
+```cpp
+class MeshColorizer {
+ public:
+  struct Params { /* weights, tolerances, mode (best / weighted / median), subdivision */ };
+  // Accumulate one keyframe; can be called for thousands of keyframes.
+  template <typename SensorType>
+  void addKeyframe(const ColorImageConstView& image, const MonoImageConstView* mask,
+                   const DepthImageConstView* depth /*nullable*/, const Transform& T_L_S,
+                   const SensorType& sensor, const CudaStream&);
+  template <typename SensorType>
+  void addKeyframe(const ThermalImageConstView& image, ...);   // scalar modality
+  void finalize(ColorMesh* mesh);                 // writes vertex_appearances
+  void finalize(Mesh<ScalarArray>* mesh);         // temperature per vertex (NaN = unseen)
+  void setMesh(const ColorMesh& mesh);            // vertices + normals (welded or flat)
+};
+```
+
+**Per-vertex accumulator** (device, one entry per vertex):
+
+- `float4 sum_wc` (or `float sum_wv` for scalars), `float sum_w`;
+- `best_w` + `best_value` for best-view mode.
+
+The memory cost is O(V), independent of the number of keyframes.
+
+**Kernel** (one thread per vertex, per keyframe; reuses the logic of `projectVertex` in
+`projective_texture_mapper.cu:36`):
+
+1. `p_S = T_S_L * v`; `sensor.project(p_S, &u)`, which works for `Camera` and `Lidar`.
+2. Visibility, with a tolerance of `max(occlusion_tolerance_m, k * voxel_size)`:
+   - Camera keyframe: depth from `SphereTracer::renderImageOnGPU` against the **final TSDF**
+     (sphere_tracer.h:59). This keeps it consistent with the mesh even if the recorded image had
+     no depth. Render at reduced resolution (`ray_subsampling_factor`) for
+     speed.
+   - LiDAR keyframe: use the recorded spherical depth (`Lidar::interpolateDepthImage`,
+     nearest neighbour), because the sphere tracer has no LiDAR model.
+   - Later (P5): a small CUDA z-buffer rasterizer of the final mesh, generic over `SensorType`.
+     It replaces both and is exactly consistent with the mesh being colored.
+3. Weight:
+   `w = cos(θ)^a · (1 / d²)^b · sharpness_kf^c · border_falloff(u) · valid_exposure(px)`,
+   where:
+   - θ is the angle between the vertex normal (`MeshBlock::vertex_normals`) and the view ray;
+   - views with `cos θ < cos_min` (e.g. 75°) are rejected;
+   - `border_falloff` lowers the weight near the image border (vignetting, distortion residue);
+   - the pixel is rejected if it is saturated or the mask says invalid.
+4. Sampling: bilinear (`interpolate2DLinear`) for camera images; nearest neighbour plus mask for
+   LiDAR images. This is the same rule as a4 in `MultiModalLidar.MD`.
+5. Accumulate:
+   - `best` mode: `atomicMax` on a packed (weight, keyframe) key, then the value is fetched in
+     `finalize`, or a second pass over the best keyframe;
+   - `weighted` mode: `atomicAdd` of `w·c` and `w`. The weight is sharpened with an exponent
+     (`w^p`, p≈4), so the result is a soft best view.
+
+`best` is the sharpest result but shows seams between views. `weighted` with a high exponent is
+the recommended default. A robust `median` (outlier rejection against moving objects) can come
+later as two passes: a weighted mean, then a mean that discards samples more than k·σ away.
+
+Frustum culling: skip keyframes whose frustum contains none of the mesh blocks
+(`ViewCalculator`). Do not cull per vertex; a per-vertex test is cheap enough.
+
+**Unobserved vertices:**
+
+- Color falls back to the online `ColorLayer` value (current `updateAppearanceGPU`), so the
+  output is never worse than today.
+- Scalars become NaN, matching `AppearanceGetter<ThermalVoxel>`.
+
+**Which mesh:**
+
+- Per-vertex mode: the welded `MeshBlockLayer` merged via `getMesh()` (layer.h:350). This keeps
+  the same topology as `~/save_ply`.
+- Atlas mode (P4): the flat triangle-list mesh, which `ProjectiveTextureMapper` already
+  expects.
+
+**Optional subdivision** (P3): per-vertex colors are limited by vertex density (about one vertex
+per voxel edge). Midpoint subdivision of each triangle (1–2 levels, 4× / 16× vertices) before
+coloring raises the color resolution without changing the geometry. This is a cheap
+intermediate step before texturing.
+
+### P3. Exposing it
+
+1. **ROS service `~/colorize_mesh`** in `NvbloxNode`. Reuse `nvblox_msgs/srv/FilePath`; the path
+   is the output file, `.ply`. A dedicated `ColorizeMesh.srv` (output path, keyframe dir,
+   modality, mode) can come later.
+   - It is registered next to `save_ply` (`nvblox_node.cpp:436`) and runs as a
+     `ServiceRequestTask` on `file_path_service_queue_`, exactly like `savePly`
+     (`nvblox_node.cpp:1617`).
+   - Steps:
+     1. flush the keyframe writer;
+     2. `static_mapper_->updateColorMesh(UpdateFullLayer::kYes)`;
+     3. merge the mesh;
+     4. stream the keyframes from disk through `MeshColorizer`;
+     5. write the PLY.
+   - The same for thermal, writing a PLY with a scalar `temperature` property (extend
+     `PlyWriter` with a named scalar, or reuse `intensity`) plus a colormapped RGB.
+   - Mapping is blocked while it runs. That is acceptable, because the service is meant to be
+     called at the end of a run.
+2. **Offline CLI `nvblox_colorize_mesh`** (`core/executables/` or `nvblox_ros/src/`):
+   `--map map.nvblx --keyframes dir --out mesh.ply [--trajectory traj.tum] [--mode weighted]
+   [--modality thermal] [--subdivide 1] [--atlas]`.
+   - It loads with `Mapper::loadMap`, meshes, and colors.
+   - Re-running with other parameters or optimized poses needs no robot or bag.
+   - **This is the main tool.** The ROS service is a convenience wrapper around the same
+     library call.
+3. **nvblox_torch (later, optional):** bind `MeshColorizer` so that Python can feed keyframes,
+   e.g. images that were undistorted or exposure-corrected in Python.
+   `nvblox_torch/nvblox_torch/mesh.py` / `rendering.py` already wrap the mesh and sphere tracing.
+4. **Alternative keyframe source:** a `RosDataLoader`-based reader that takes frames straight
+   from a rosbag (`rosbag_data_loader.hpp`), so recording is not needed when the bag exists.
+   It shares the selection code from P1.
+
+### P4. Texture atlas (later)
+
+This extends `ProjectiveTextureMapper` instead of writing a new mapper:
+
+1. **View selection per triangle over N keyframes:**
+   - run the P2 scoring per triangle (the weight is the minimum over its three vertices, and
+     all three must be visible);
+   - keep the best keyframe id per triangle (`atomicMax` packed key);
+   - this removes the 32-camera stack array (`projectTrianglesKernel`, …cu:127).
+2. **Label smoothing:** a few iterations of majority voting over triangle neighbours (or graph
+   cut, later). This reduces the number of view switches, i.e. seams.
+3. **Charts:** connected triangle groups with the same keyframe. Compute each chart's 2D
+   bounding box in its keyframe image and crop it out with padding.
+4. **Packing:** shelf or skyline bin packing of the crops into one or more atlas pages, e.g.
+   4096². This replaces the full-image concatenation in `TextureAtlas::buildAtlasAsync`, so
+   memory scales with surface area, not with the number of keyframes.
+5. **UVs:** write `vertex_uvs` per triangle corner into the flat mesh (uv = crop offset + pixel ·
+   scale).
+6. **Seam blending (optional):** blend colors along chart borders, or apply per-chart gain
+   compensation (simple global color adjustment: solve per-keyframe gains from vertices seen in
+   several keyframes).
+7. **Export:** `io::outputTexturedMeshToObj(mesh, atlas_pages, path)`, writing OBJ + MTL + PNG
+   with `vt`/`f v/vt`. glTF (`.glb`) can come later. PLY is a poor fit, because texture
+   coordinates there are non-standard.
+
+   The textured flat mesh plus atlas can be shown directly in `nvblox_renderer`.
+
+Thermal atlas: same charts, but the atlas pixels hold float temperatures. Export a float TIFF or
+EXR, or a colormapped PNG plus a 16-bit centi-Kelvin PNG. LiDAR thermal images are sparse and
+low resolution, so an atlas brings little there. Per-vertex coloring is the main path for LiDAR
+thermal; the atlas is mainly for camera RGB and thermal cameras.
+
+### P5. Generic mesh depth rasterizer (later)
+
+`core/src/rays/mesh_rasterizer.cu`: a CUDA z-buffer rasterizer, templated on `SensorType`, with
+one thread per triangle and `atomicMin` on the depth as in the LiDAR projection kernel.
+
+- It gives occlusion against exactly the mesh that is being colored, for both `Camera` and
+  `Lidar`.
+- It removes the dependency on the sphere tracer and on recorded LiDAR depth, which is noisy.
+
+---
+
+## 3. Files to touch
+
+| File | Change |
+|---|---|
+| `core/include/nvblox/post_coloring/keyframe.h`, `keyframe_io.h`, `core/src/post_coloring/keyframe_io.cpp` (new) | `KeyframeMeta`, CSV + image read/write |
+| `core/include/nvblox/post_coloring/mesh_colorizer.h`, `core/src/post_coloring/mesh_colorizer.cu` (new) | accumulator, projection/visibility/weight kernel, finalize; instantiate for `Camera`, `Lidar` (`instantiate_sensor.cuh`) |
+| `core/src/post_coloring/image_quality.cu` (new) | Laplacian variance, saturation fraction |
+| `core/include/nvblox/projective_texturing/*`, `core/src/projective_texturing/*` | P4: N-keyframe selection, chart cropping/packing, `Lidar` support |
+| `core/include/nvblox/io/mesh_io.h`, `core/src/io/mesh_io.cpp`, `ply_writer.h/.cpp` | write `ColorMesh` / scalar mesh directly (not only `ColorMeshLayer`), named scalar property; P4: OBJ+MTL writer |
+| `core/include/nvblox/mapper/mapper.h` | const accessors for the LiDAR depth/attribute images and masks (~line 976) |
+| `core/CMakeLists.txt` | new sources (next to `src/projective_texturing/*`, line ~143), executable `nvblox_colorize_mesh` |
+| `core/tests/test_mesh_colorizer.cu` (new) | see section 5 |
+| `nvblox_ros/include/nvblox_ros/keyframe_recorder.hpp`, `nvblox_ros/src/lib/keyframe_recorder.cpp` (new) | selection, writer thread |
+| `nvblox_ros/src/lib/nvblox_node.cpp`, `nvblox_ros/include/nvblox_ros/nvblox_node.hpp` | recorder hooks in `processColorImage` / `processLidarPointcloud`, `~/colorize_mesh` service |
+| `nvblox_ros/include/nvblox_ros/node_params.hpp`, `node_params.cpp` | `keyframes.*` and `post_coloring.*` params |
+| `nvblox_msgs/srv/ColorizeMesh.srv` (optional) | richer request than `FilePath` |
+| `nvblox_core/nvblox_torch` (optional) | bindings |
+
+---
+
+## 4. Proposed implementation order
+
+1. **Minimal first step: per-vertex re-coloring of the existing mesh, camera RGB.**
+   - P1 for RGB only, and P2 with `weighted` mode.
+   - Visibility via `SphereTracer`.
+   - Exposed as `~/colorize_mesh` and writing a PLY.
+   - Already noticeably sharper than today: best views instead of the blend of all views,
+     and no nearest-voxel lookup. It uses the same topology as `~/save_ply`, so it is easy to
+     compare.
+2. **Offline CLI** with `--map` / `--keyframes` / `--trajectory`.
+3. **Thermal:** LiDAR thermal keyframes (Mapper accessors), scalar accumulation, PLY with a
+   `temperature` property plus colormapped RGB. A thermal camera follows when that input exists.
+4. **Midpoint subdivision** (more color samples per area).
+5. **Texture atlas** (P4) + OBJ export, then seam/gain compensation.
+6. **Mesh rasterizer** (P5), median mode, nvblox_torch bindings, rosbag keyframe source.
+
+## 5. Testing
+
+- **Core unit tests** (`core/tests/test_mesh_colorizer.cu`, pattern of
+  `test_projective_texture_mapper.cu`):
+  1. A plane with a high-frequency checkerboard and synthetic keyframes rendered from known
+     poses. Assert that the post-colored vertex error is clearly lower than the error of the
+     online `ColorLayer` path at the same voxel size.
+  2. Occlusion: a front plane hides part of a back plane. Back-plane vertices get no color from
+     the occluded keyframe.
+  3. Grazing angle: two views, one at 80°; the weight goes to the frontal view.
+  4. Scalar: constant temperature per plane via a `Lidar` keyframe. NaN where unseen and
+     masked-out pixels ignored.
+  5. Keyframe I/O round trip (CSV + images).
+- **Selection test:** a sequence with one blurred frame (box blur) in the window; the
+  sharp frame is chosen.
+- **ROS:** a bag with RGB (+ LiDAR thermal). Record keyframes, call `~/colorize_mesh`, and
+  compare with `~/save_ply` in MeshLab or Blender. Check disk usage and the writer-drop
+  warning at a high frame rate.
+- **Performance:** timers `post_coloring/render`, `post_coloring/accumulate`. Rough target:
+  1 M vertices × 1000 keyframes in under a minute on a desktop GPU. The rendering at reduced
+  resolution should dominate.
+
+## 6. Open questions
+
+- **Pose accuracy:** post-coloring is only sharp if poses are better than about one pixel at
+  the working distance. Without loop closure, drift between revisits causes ghosting.
+  - Mitigations:
+    - the optimized trajectory input (`--trajectory`);
+    - preferring temporally close keyframes per region;
+    - later, photometric pose refinement per keyframe.
+- **Lens distortion:** `cameraFromMessage` ignores `D` (`image_conversions.cpp:29`), so
+  keyframes must come from rectified topics (`image_rect`). Should distortion be supported
+  instead?
+- **Exposure / white balance:** auto-exposure differs between keyframes. Per-keyframe gain
+  compensation (P4 step 6) may be needed even for per-vertex mode.
+- **Dynamic objects:** people in keyframes paint onto the static mesh. Possible fixes: median
+  mode, or reusing the `MultiMapper` dynamic/human masks as keyframe masks.
+- **Thermal source:** is LiDAR-registered thermal the long-term source, or a thermal camera?
+  That decides whether the thermal atlas is worth doing.
+- **Storage budget:** PNG at 5 Hz is several GB per hour for HD RGB. Options: JPEG quality, or
+  stricter pose novelty limits.
+- **Coordinate frame:** keyframes store `T_L_S` in the global frame at record time. If the map
+  is later loaded with a different frame or a ground-plane alignment (`outputColorMeshLayerToPly`
+  with `Plane`), apply the same transform to the keyframes.

@@ -1,0 +1,483 @@
+# Meta objects: persistent 3D instances from image + LiDAR segmentation
+
+Goal:
+
+- **a)** fuse **2D instance masks** from pluggable image segmentation models (SAM / SAM2,
+  Grounded-SAM / other open-vocabulary models, Mask R-CNN / YOLO-seg, ...) with **geometric
+  segmentation of LiDAR data** (range-image clustering, plane removal, map-level connected
+  components) into persistent 3D object instances in the nvblox map.
+- **b)** turn each instance into a **meta object**: a map entity (voxels / block set / bounding
+  volume) that carries
+  - a **state vector** of user- or model-defined attributes (class, open/closed, temperature,
+    embedding, ...), and
+  - an **observation history**: one entry per sighting, with sensor pose, image reference or crop,
+    modality (RGB, thermal, LiDAR, ...), timestamp and mask.
+- **c)** expose the store over ROS: query, label (set state), fetch observations, visualize, and
+  save/load it together with the map.
+
+Branch: to be created off `feature/multiModalLidar` in `isaac_ros_nvblox` and in the
+`nvblox_core` submodule, because it builds on the LiDAR attribute projection from that branch.
+
+Paths below are relative to `src/isaac_ros_nvblox/`; `core/` is short for
+`nvblox_ros/nvblox_core/nvblox/`.
+
+---
+
+## 1. What nvblox has today
+
+### 1.1 Masks and segmentation: binary only, used for human/dynamic splitting
+
+```
+segmentation Image (mono8) + CameraInfo ──► NvbloxNode (use_segmentation=true)
+        (nvblox_node.cpp:247-330, ApproximateTime sync with depth / color)
+    ──► processDepthImage: monoImageFromImageBufferAsync → mask_image_   (nvblox_node.cpp:1040)
+    ──► MultiMapper::integrateDepth(depth, mask, T_L_CD, T_CM_CD, ...)    (nvblox_node.cpp:1054)
+          (core/include/nvblox/mapper/multi_mapper.h:209,
+           impl: core/include/nvblox/mapper/internal/impl/multi_mapper_impl.h:128)
+          ├─ MaskPreprocessor: remove small connected components (core/src/sensors/mask_preprocessor.cpp)
+          ├─ ImageMasker::splitImageOnGPU → foreground/background depth (core/include/nvblox/semantics/image_masker.h:63)
+          └─ background → static TSDF, foreground → human occupancy mapper
+```
+
+Key facts:
+
+1. The mask is a **`MonoImage` interpreted as 0 / >0** (multi_mapper.h:201). There is no notion of
+   instance IDs, classes or scores. It is only valid for `kHumanWith*` mapping types
+   (multi_mapper_impl.h:134), and it is only wired for depth cameras, not LiDAR.
+2. `ImageMasker` already handles the **depth-to-mask-camera reprojection** (`T_CM_CD`, separate
+   intrinsics). The same transform/intrinsics plumbing in `processDepthImage`
+   (nvblox_node.cpp:1014-1030) is reusable for instance masks.
+3. `maskFromDetections` (`core/include/nvblox/semantics/mask_from_detections.h:36`) rasterises
+   `ImageBoundingBox` (`core/include/nvblox/core/types.h:153`) detections into a mask.
+4. `nvblox_msgs/msg/SemanticLabelsStamped.msg` is just `header + string labels` and is used only
+   by the `nvblox_examples/semantic_label_conversion` Python helpers.
+
+### 1.2 Per-voxel appearance / semantics: the projective appearance integrator
+
+- `FeatureVoxel` (`core/include/nvblox/map/voxels.h:85`) stores a `FeatureArray`
+  (`Array<__half, 128>`, `core/include/nvblox/core/feature_array.h:28`) plus a weight. That is
+  **256 B per voxel**, fused with an exponential filter. It is meant for dense embeddings
+  (e.g. CLIP / RADIO features). It is **not** suitable for discrete IDs: blending two IDs is
+  meaningless.
+- `Mapper::integrateFeatures` (`core/include/nvblox/mapper/mapper.h:251`, impl
+  `mapper_impl.h:251`) integrates a `MaskedFeatureImageConstView` without a depth image, so the
+  surface is found by sphere tracing the TSDF.
+- All appearance layers (`ColorLayer`, `FeatureLayer`, `ThermalLayer`) go through
+  `integrateBlocksKernel<UpdateFunctor, VoxelType, SensorType>`
+  (`core/include/nvblox/integrators/internal/cuda/impl/projective_integrator_impl.cuh:117`):
+  1. project the voxel;
+  2. get the surface depth (depth image or sphere-traced);
+  3. check the truncation band (occlusion test);
+  4. sample the image: **linear for cameras, `interpolate2DClosest` for LiDAR**
+     (`core/include/nvblox/interpolation/interpolation_2d.h:76`);
+  5. apply the voxel functor with `is_active` from the `MaskedImageView` mask.
+
+  There is one `integrateBlocks` specialisation per voxel type (impl.cuh:334/368/401). The fusion
+  rule lives in `UpdateAppearanceVoxelFunctor`
+  (`core/src/integrators/projective_appearance_integrator.cu:352`).
+- `SphereTracer::renderImageOnGPU` (`core/include/nvblox/rays/sphere_tracer.h:59/84`) renders a
+  dense depth image for any camera pose from the TSDF. This gives an **RGB-only camera** an
+  occlusion-correct depth in a LiDAR-only geometry setup.
+
+### 1.3 LiDAR attribute projection on this branch: per-pixel closest-point index
+
+`depthAndAttributeImagesFromPointcloudGPU`
+(`core/include/nvblox/sensors/internal/cuda/impl/pointcloud_to_depth_conversion_impl.cuh:312`)
+works as follows:
+
+- `closestPointImageFromPointcloudKernel` (impl.cuh:223) does
+  `atomicMin(pixel, packDepthAndPointIndex(depth, idx))` (impl.cuh:247).
+- So `closest_point_buffer_` (`device_vector<unsigned long long>`, `multi_mapper.h:394`,
+  `mapper.h:978`) holds, **per LiDAR pixel, the index of the closest point**.
+- `imagesFromClosestPointImageKernel` (`core/src/sensors/pointcloud_to_depth_conversion.cu:73`)
+  gathers color / temperature of that point into images aligned with the spherical depth image,
+  with per-attribute validity masks.
+- The ROS side already reads extra `PointCloud2` fields into `nvblox::Pointcloud` channels
+  (`nvblox_ros/src/lib/conversions/pointcloud_conversions.cu:220-446`, params `lidar_*_field` in
+  `node_params.hpp:164+`).
+
+**Consequence:** a per-point `uint32` instance/cluster label is "just another attribute". It gets
+the same occlusion-correct gather for free and becomes a LiDAR-aligned **instance image** that the
+projective integrator can consume with the `Lidar` sensor and nearest-neighbour sampling. The
+reverse direction also works: the buffer maps every pixel back to a point index, so labels
+decided per pixel can be written back to points (labelled cloud for debugging/export).
+
+The entry check at impl.cuh:323 (`CHECK(... == SensorModality::kLidar)`) is the only thing that
+stops this function from also projecting LiDAR points into a **pinhole camera** (sparse camera
+depth + point-index image). Section 3.3 uses that.
+
+### 1.4 Storage, publishing, messages
+
+- **Layers:** `Mapper` creates the `LayerCake` with `TsdfLayer, ColorLayer, FeatureLayer, ...`
+  (`core/src/mapper/mapper.cpp:36/41`). Derived layers are cleared in `clearBlocksInLayers`
+  (mapper.cpp:375). `LayerCake` is keyed by `typeid`, so each layer needs its own voxel struct.
+- **Map saving:** `~/save_map` / `~/load_map` (`nvblox_ros/src/lib/nvblox_node.cpp:440/444`,
+  handlers at :1673/:1708) call `Mapper::saveLayerCake` (`mapper.h:780`). That writes an SQLite file
+  through `map_saving::Serializer` (`core/include/nvblox/map_saving/internal/serializer.h:52`).
+  Layer types are registered by name in
+  `core/include/nvblox/map_saving/internal/impl/common_types_impl.h:74-87`. `SqliteDatabase`
+  (`.../sqlite_database.h:46-63`) exposes plain statements and blob I/O, so extra non-layer tables
+  are easy to add.
+- **Publishing:** `LayerPublisher` (`nvblox_ros/src/lib/layer_publishing.cpp`) has generic
+  `publishVoxelLayerUsingMarker/Plugin` templates driven by a `voxel → ColorRGBA` functor
+  (:312/:445; see `ThermalVoxelToRgb` :111). Publishing is gated by subscriber bitmask
+  (:693-722). `AppearanceGetter<VoxelType>` (`core/include/nvblox/mesh/internal/appearance_getter.h:31`)
+  colours meshes per voxel type.
+- **Messages:** `nvblox_msgs` has `Mesh`, `VoxelBlockLayer`, `DistanceMapSlice`,
+  `SemanticLabelsStamped` and the services `FilePath` and `EsdfAndGradients`. There is **nothing
+  object-level**.
+- **No 3D clustering** exists in core. The only connected-components code is 2D mask cleanup
+  (`mask_preprocessor.cpp:66`).
+
+**Conclusion:** the integration machinery (projection, occlusion, LiDAR alignment, per-voxel
+fusion, serialization, publishing) is all there. What is missing:
+
+1. a discrete **instance voxel type** with a voting update instead of blending;
+2. a **data-association step** between per-frame mask IDs and persistent object IDs;
+3. an **object-level store** (state vector, observations) next to the voxel layer;
+4. ROS **messages/services** and an input path for instance masks / labelled clouds.
+
+---
+
+## 2. Representation: instance-ID voxel layer vs. object list
+
+| | **A. Instance voxel layer** | **B. Object list only** (ConceptGraphs-style: per-object point cloud / bbox) | **C. Hybrid (recommended)** |
+|---|---|---|---|
+| Occlusion-aware fusion | yes, via the TSDF band (existing kernel) | no, needs its own visibility logic | yes |
+| Consistency with the map (clearing, decay, LiDAR deintegration) | automatic: same blocks, same `clearBlocksInLayers` | duplicated geometry drifts from the TSDF | automatic |
+| Per-voxel queries ("which object is at p?", ESDF per object) | O(1) | point-cloud kNN | O(1) |
+| Object-level attributes / history | awkward | natural | natural |
+| Memory | ~12 B/voxel (see 3.1) | small | ~12 B/voxel + small store |
+| Open-vocabulary embeddings | per voxel = 256 B (`FeatureLayer`), expensive | one per object, cheap | one per object in the store; `FeatureLayer` optional |
+
+**Recommendation: C.**
+
+- **Geometry and identity per voxel** go in a new `InstanceLayer` (GPU, part of the `LayerCake`,
+  saved with the map).
+- **Semantics, state and history per object** go in a `MetaObjectStore` (CPU), keyed by the same
+  global 32-bit ID.
+- The store holds derived geometry (block set, AABB/OBB, voxel count) that is refreshed from the
+  layer. The layer is the single source of truth for "which voxels belong to object *k*".
+
+---
+
+## 3. Proposal
+
+### 3.1 `InstanceVoxel` / `InstanceLayer` (core)
+
+```cpp
+/// Discrete instance label near the surface, fused by voting (no blending).
+struct InstanceVoxel {
+  static constexpr int kNumCandidates = 2;
+  using ArrayType = InstanceIdArray;             // Array<uint32_t, 1>: label image element
+  __host__ __device__ InstanceVoxel() : ids{kNoInstance, kNoInstance}, weights{0.f, 0.f} {}
+  uint32_t ids[kNumCandidates];                  // 0 = background / no instance
+  __half   weights[kNumCandidates];              // vote mass per candidate
+  __host__ __device__ uint32_t id() const;       // argmax, kNoInstance if below min weight
+};
+```
+
+- That is 12 B per voxel (≈6 KB per 8³ block). Two candidates with a "space-saving" update
+  (matching slot += w; else decay the weakest slot and replace it if it reaches ≤ 0) are enough
+  to absorb label flicker at boundaries without a full histogram.
+- `id = 0` is an explicit background vote. Mask pixels that are valid but belong to no instance
+  vote for background, which erodes wrong labels.
+- Files: mirror the `ThermalVoxel` checklist from `MultiModalLidar.MD` §b2:
+  - `voxels.h`, `common_names.h` (`InstanceLayer`, `InstanceImage = Image<InstanceIdArray>`);
+  - `layer.cu` / `blox.cu` instantiations;
+  - `core/src/gpu_hash/instance_layer_specialization.cu`;
+  - `types.h` `LayerType::kInstance`;
+  - serializer + streamer traits;
+  - `common_types_impl.h` `registerType("instance_layer", ...)`;
+  - `mapper.cpp:36/41` `LayerCake::create`;
+  - `clearBlocksInLayers` (mapper.cpp:375).
+- **Integrator:** `ProjectiveInstanceIntegrator`. It reuses `integrateBlocksKernel` with a new
+  `UpdateInstanceVoxelFunctor` and an `integrateBlocks` specialisation (pattern at
+  impl.cuh:388-401). It needs one kernel change: **labels must always use
+  `interpolate2DClosest`**, also for cameras. Add an `if constexpr` on `VoxelType` next to the
+  LiDAR branch at impl.cuh:~165.
+- Only voxels inside the truncation band are labelled, so only surface voxels are labelled.
+  `InstanceVoxel::id()` is valid only where the TSDF voxel has weight > 0. That keeps the layer
+  consistent with decay/clearing without extra bookkeeping.
+
+### 3.2 Input interfaces (pluggable segmentation)
+
+Segmentation runs **outside nvblox** in a new Python package `nvblox_segmentation` with an
+abstract backend:
+
+```python
+class InstanceSegmenter(ABC):
+    def segment(self, image: np.ndarray, prompts: list[str] | None) -> list[Instance]: ...
+# Instance: mask (bool HxW), score, class_name, track_id (optional), embedding (optional)
+```
+
+- Backends: SAM2 (automatic masks, or the video predictor for temporally stable `track_id`s),
+  Grounded-SAM / Grounding-DINO + SAM (text prompts as a parameter), YOLO-seg / Mask2Former.
+- The node publishes a new message:
+
+```
+# nvblox_msgs/InstanceMask.msg
+std_msgs/Header header            # stamp + frame_id of the source image
+sensor_msgs/Image labels          # mono16 / 32SC1, 0 = no instance, k = index into instances
+sensor_msgs/CameraInfo camera_info
+uint8 modality                    # RGB=0, THERMAL=1, DEPTH=2, LIDAR=3, ...
+InstanceInfo[] instances          # local_id, track_id, class_name, score, float32[] embedding, bbox
+string source_image_topic         # for observation storage (see 3.7)
+```
+
+- **Geometric LiDAR segmentation** is pluggable the same way. An external node (ground/plane
+  removal + range-image or Euclidean clustering, e.g. Bogoslavskyi–Stachniss, `patchwork++`)
+  republishes the scan with a `uint32 cluster` field (0 = ground/background).
+  - nvblox reads it like `lidar_thermal_field`: a new `lidar_instance_field` param in
+    `node_params.hpp`, a `Pointcloud::instances()` channel, and one more output of
+    `imagesFromClosestPointImageKernel`.
+  - A built-in GPU range-image clustering on `depth_frame_from_pointcloud_` can follow later. The
+    interface stays the same.
+
+Labelled images and labelled clouds then take **one code path**: per-frame label image + sensor
+model + depth image → association → integration.
+
+### 3.3 2D → 3D: depth for the mask frame
+
+For a mask from camera *C* at time *t*, the integrator needs a depth image in *C*. Options:
+
+| Option | How | Pro | Con |
+|---|---|---|---|
+| D1 depth camera | existing depth image + `T_CM_CD` (as `ImageMasker`) | dense, measured | only with RGB-D |
+| **D2 sphere-traced TSDF depth** | `SphereTracer::renderImageOnGPU(camera, T_L_C, ...)`; the same fallback `integrateFeatures` uses today | dense, occlusion-consistent with the map, works for LiDAR-only geometry | object must already be in the TSDF (lags by ~1 scan); costs one render per mask |
+| D3 LiDAR projected into camera | lift the `kLidar` check at impl.cuh:323, call `depthAndAttributeImagesFromPointcloudGPU<Camera>` with the scan nearest in time | gives a **per-point label** (point index per camera pixel) for free | sparse; time sync and parallax between scan and image |
+
+**Recommendation:**
+
+- Use **D1 if a depth image is present, else D2** for voxel integration.
+- Use **D3 only to label LiDAR points** (debug/export, and as evidence for the cluster merge in
+  3.5). It is not needed for the map.
+
+### 3.4 Data association across frames (GPU voting + CPU matching)
+
+Per incoming label image (local IDs `l`, persistent IDs `g`):
+
+1. **Overlap pass** (new kernel, same voxel iteration and occlusion test as
+   `integrateBlocksKernel`, run on the blocks from `ViewCalculator`). For every in-band voxel with
+   label pixel `l > 0`:
+   - emit the pair `(l, voxel.id())`;
+   - also emit `(0, g)` for in-band voxels of `g` that fall outside every mask, so visible-but-
+     unmasked object area is counted.
+
+   `thrust::sort` + `reduce_by_key` on the device then gives:
+   - `inter(l, g)`;
+   - `|l|`, the number of voxels the mask hits;
+   - `|g_vis|`, the number of voxels of `g` that are visible in this frame.
+2. **Score:**
+   - `IoU = inter / (|l| + |g_vis| − inter)`, plus the containment
+     `inter / min(|l|, |g_vis|)`, to cope with partial views and over-segmentation (SAM parts).
+   - Optional gates:
+     - class compatibility;
+     - embedding cosine similarity (open-vocabulary);
+     - `track_id` prior: if `track_id` was mapped to `g` last frame, boost that pair.
+3. **Matching:** greedy by score (Hungarian is unnecessary at < 100 masks).
+   - Matched `l` → `g`.
+   - Unmatched `l` with `|l| ≥ min_object_voxels` → new `g` from the store.
+   - Smaller masks are dropped.
+   - `l` with strong containment in **two** `g`s → merge candidate, recorded in the store. Merge
+     after `n_merge_evidence` frames with a union-find in the store, plus a remap LUT applied on
+     read and lazily rewritten in the layer by a relabel kernel.
+4. **Relabel** the label image `l → g` (LUT kernel) and run `ProjectiveInstanceIntegrator`.
+   Then the store updates per-object stats from the updated blocks: block set, voxel count, AABB
+   via a per-block reduction over `InstanceVoxel::id()`.
+
+Cost: one extra pass over in-view blocks per mask frame, roughly the cost of colour integration.
+Mask rates (1–5 Hz for SAM-class models) are far below LiDAR rates, so this is not on the hot
+path.
+
+### 3.5 Merging image instances with LiDAR geometric clusters
+
+Both sources go through 3.4, but with different **authority**:
+
+| Source | Identity (split/merge) | Class / semantics | Geometry extent | Creates objects |
+|---|---|---|---|---|
+| Camera masks | authoritative | yes | inside camera FOV | yes |
+| LiDAR clusters | evidence only | no | full 360°, beyond camera FOV | only "unclassified" objects |
+
+Rules for a LiDAR cluster `c`:
+
+- `c` matches exactly one `g` (containment ≥ τ): integrate with weight `w_lidar < w_cam`. This
+  extends the object outside the camera FOV and fills thin structure SAM misses.
+- `c` overlaps ≥ 2 objects: do not integrate it. This is typical under-segmentation (touching
+  objects). It only counts as weak merge evidence, and never merges two camera-confirmed objects
+  of different classes.
+- `c` is unmatched and its size is in `[min, max]`: create a `g` with `class = unknown`,
+  `source = lidar`. A later camera mask claims it via normal association.
+- Plane/ground points (`cluster = 0`) vote background. That removes floor bleed-through at
+  object bases, a common SAM failure.
+
+**Map-level refinement** (later, CPU, at low rate, e.g. with the ESDF update):
+
+- per-object 26-connected components over the object's surface voxels;
+- split disconnected fragments, or drop fragments below a size;
+- optional RANSAC plane removal on the mesh.
+
+This catches errors per-scan clustering cannot.
+
+### 3.6 `MetaObjectStore` (core, CPU)
+
+`core/include/nvblox/semantics/meta_object_store.h` (new), owned by `MultiMapper` next to the
+background mapper. Instance integration always goes into the **static/background** mapper, the
+same as colour today (multi_mapper_impl.h:230).
+
+```cpp
+struct StateAttribute {           // one entry of the state vector
+  std::string key;                // "class", "open", "temperature_c", "clip", ...
+  std::vector<float> value;       // scalar, vector or embedding
+  std::string text;               // categorical / free text
+  float confidence; Time stamp; std::string source;   // "user", "grounded_sam", "thermal_layer"
+};
+struct Observation {
+  uint64_t id; uint32_t object_id; Time stamp; Modality modality;
+  std::string sensor_frame; Transform T_L_S; SensorIntrinsics intrinsics;  // Camera or Lidar
+  ImageBoundingBox bbox; std::vector<uint32_t> mask_rle;  // mask cropped to bbox, RLE
+  float score; float visible_fraction; float view_distance_m;
+  std::string frame_key;          // reference into the keyframe store (3.7), may be empty
+};
+struct MetaObject {
+  uint32_t id; std::map<std::string, StateAttribute> state;
+  std::unordered_set<Index3D> blocks; AxisAlignedBoundingBox aabb; int num_voxels;
+  std::map<std::string, float> class_histogram;  // fused over observations
+  std::vector<uint64_t> observation_ids; Time first_seen, last_seen;
+};
+```
+
+- **State vector:** a typed key→value map instead of a fixed-size vector. The schema is
+  user/model-defined and changes per application.
+  - Model-derived keys (class histogram argmax, mean embedding) are updated automatically.
+  - User keys are only written via a service.
+  - Derived physical attributes can be pulled from other layers on demand, e.g. the mean
+    `ThermalLayer` temperature over the object's voxels.
+- **Garbage collection:** an object whose voxel count stays 0 for `t_gc` (cleared or decayed) is
+  marked `stale`, not deleted, so its history survives.
+
+### 3.7 Observation storage
+
+| Option | RAM / disk | Pro | Con |
+|---|---|---|---|
+| Full images in RAM | 1080p RGB ≈ 6 MB/frame, unbounded | trivial | does not scale beyond minutes |
+| Per-object crops on disk | small | simple query | loses context, duplicates pixels across objects |
+| **Keyframes on disk, shared by observations** | one file per accepted frame | crops on demand, full context, no duplication | needs a keyframe policy + async writer |
+
+**Recommendation:** keep observation metadata (incl. RLE mask) in memory, and store **frames on
+disk as keyframes** under `<session_dir>/frames/<modality>/<stamp>.{jpg,png,tiff}`:
+
+- RGB is stored as JPEG; raw thermal as 16-bit PNG/TIFF, to keep centi-Kelvin.
+- A frame is written only if at least one observation is accepted by the **view-diversity
+  policy**: for that object and modality, the new view differs by > Δangle / Δdistance from the
+  kept ones, or has a better score. The number of kept views per object and modality is capped
+  (`max_observations_per_object`). Rejected observations keep only their metadata (pose, stamp),
+  and can be dropped entirely with a param.
+- Writing happens on a background thread. The node keeps a ring buffer of recent source images
+  keyed by stamp, filled from `source_image_topic`, extending `CameraCache`
+  (`nvblox_ros/include/nvblox_ros/camera_cache.hpp`).
+- LiDAR observations store pose, stamp and the object's point indices, or optionally the
+  cropped points as `.npz`, instead of an image.
+- **Map saving:** a `MetaObjectSerializer` writes the tables `meta_objects`, `state_attributes`
+  and `observations` into the **same SQLite file** as the layers via `SqliteDatabase`
+  (blob for RLE/embeddings). The frame directory is saved next to it. `~/save_map` /
+  `~/load_map` need no API change.
+
+### 3.8 ROS interface (`nvblox_msgs`, `nvblox_ros`)
+
+New messages and services:
+
+| Type | Content |
+|---|---|
+| `msg/InstanceMask`, `msg/InstanceInfo` | input, see 3.2 |
+| `msg/StateAttribute` | `key, float32[] value, text, confidence, stamp, source` |
+| `msg/MetaObject` | `id, StateAttribute[] state, class_name, confidence, geometry_msgs/Point centroid, aabb min/max (or vision_msgs/BoundingBox3D), num_voxels, num_observations, first/last_seen, stale` |
+| `msg/MetaObjectArray` | `header, MetaObject[] objects` |
+| `msg/Observation` | `id, object_id, stamp, modality, frame_id, geometry_msgs/Pose sensor_pose, CameraInfo, bbox, sensor_msgs/Image mask, sensor_msgs/Image crop (optional), string image_uri` |
+| `srv/QueryMetaObjects` | filter: ids, class / text (embedding match if available), AABB or point+radius, `include_stale` → `MetaObject[]` |
+| `srv/SetMetaObjectState` | `id, StateAttribute[] attributes, mode {MERGE, REPLACE, DELETE_KEYS}` → `success` |
+| `srv/GetObservations` | `object_id, modality filter, max_n, include_images` → `Observation[]` (crops cut on demand from the keyframe) |
+| `srv/EditMetaObjects` (later) | merge / split / delete by id (human-in-the-loop correction) |
+
+`nvblox_ros` changes:
+
+- **`nvblox_node.cpp`:**
+  - `InstanceMask` subscriptions per camera, with a new `use_instance_segmentation` param. This is
+    separate from `use_segmentation`, which keeps its human/dynamic meaning.
+  - Queue + `processInstanceMask()`, modelled on `processColorImage` (:1182): TF lookup at the
+    mask stamp, depth source selection (3.3), then `multi_mapper_->integrateInstances(...)`.
+  - The LiDAR path in `processLidarPointcloud` (:1273) passes the `lidar_instance_field` channel.
+  - Services registered in `advertiseServices` (:432).
+- **New `nvblox_ros/src/lib/meta_object_ros.cpp`:** msg ↔ store conversions, service handlers,
+  keyframe writer thread.
+- **`layer_publishing.cpp`:** `~/instance_layer` / `~/instance_layer_marker` with an
+  `InstanceVoxelToRgb` functor (golden-ratio hash of the ID → colour), and `LayerType::kInstance`
+  in the bitmask (:693).
+- **Visualization:**
+  - `~/meta_objects` (`MetaObjectArray`, on change);
+  - `~/meta_object_markers` (`MarkerArray`: AABB line list + `TEXT_VIEW_FACING` with
+    `id: class` and selected state keys);
+  - optional `~/instance_mesh` via `AppearanceGetter<InstanceVoxel>` into a separate
+    `InstanceMeshLayer` (`MeshBlockLayer<Color>`, same pattern as `ThermalMeshLayer`), so the RViz
+    plugin needs no change;
+  - debug `~/instance_lidar_image` / labelled `PointCloud2`, like `~/lidar_image` (:1408).
+
+---
+
+## 4. Implementation order
+
+1. **`InstanceLayer` + integrator, no association** (3.1). Feed ground-truth instance images with
+   fixed global IDs (simulation or replica-style dataset) through the camera path. Check meshing,
+   publishing and map saving.
+2. **LiDAR label channel** (3.2, 3.1). Add the `lidar_instance_field` → closest-point gather →
+   LiDAR instance image path. It is almost mechanical on this branch.
+3. **Data association** (3.4) + minimal `MetaObjectStore` (IDs, block set, AABB, class
+   histogram). From here per-frame IDs become persistent.
+4. **`nvblox_segmentation` Python node** with a SAM2 and a Grounded-SAM backend, plus a dummy
+   backend for CI. Add the `InstanceMask` msg.
+5. **ROS store interface** (3.8): `MetaObjectArray`, markers, `QueryMetaObjects`,
+   `SetMetaObjectState`.
+6. **Observations** (3.7): metadata, keyframe writer, `GetObservations`, SQLite persistence.
+7. **LiDAR cluster fusion rules** (3.5) with an external clustering node; then map-level
+   connected-component refinement.
+8. **Later:**
+   - per-object embeddings for open-vocabulary query;
+   - thermal-camera observations;
+   - built-in GPU range-image clustering;
+   - per-object ESDF/collision queries.
+
+## 5. Testing
+
+- **Core unit tests** (`core/tests/`):
+  - `InstanceVoxel` voting: flicker between two IDs converges to the majority, background votes
+    erode, labels are never interpolated (boundary pixels keep integer IDs).
+  - Association: synthetic scene with two boxes, the camera moves around them, and the
+    per-frame local IDs are randomly permuted. Expect exactly two persistent IDs with ≥ 95 %
+    voxel purity. An over-segmented mask (half a box) must match, not spawn a new ID.
+  - LiDAR label gather: two points per pixel → the closer point's label wins, as in
+    `test_lidar_attribute_integration.cpp`.
+  - Store serialization round trip (objects, state, observations) through the SQLite map file.
+- **ROS:**
+  - Bag with RGB + LiDAR, `nvblox_segmentation` with the dummy backend (colour-threshold masks)
+    for deterministic CI. A SAM2 backend for manual runs.
+  - Check `~/meta_objects` ID stability over a loop, the `SetMetaObjectState` →
+    `QueryMetaObjects` round trip, and `GetObservations` crops against the source frames.
+- **Metrics:** ID switches per object per minute, voxel purity / coverage against ground truth
+  in simulation, plus the `ros/instance/*` timers. Association + integration should stay
+  < 10 ms per mask frame at 5 cm voxels.
+
+## 6. Open questions
+
+- **Where does the store live long-term?** C++ in `nvblox_node` is proposed because it must stay
+  consistent with the GPU layer and map saving. A Python "reasoning" node (LLM / VLM state updates)
+  would then talk to it only via services. Is a Python-side store needed for fast iteration?
+- **Global ID space across sessions / multi-robot:** `uint32` per map. Loading two maps needs an
+  ID remap.
+- **Dynamic objects:** meta objects are static-map entities. Should instances in the dynamic
+  foreground mapper (people) become transient meta objects, or stay excluded?
+- **State attribute schema:** free-form keys are proposed. Should there be an optional JSON
+  schema per class (e.g. `door: {open: bool}`) that the service validates?
+- **Relabel on merge:** a lazy remap LUT vs. an eager GPU relabel of the layer. Eager is simpler
+  for consumers of `~/instance_layer`; lazy is cheaper.
+- **Object state over time:** should "open/closed" changes trigger geometry re-association, e.g. a
+  door swinging should not create a new object?

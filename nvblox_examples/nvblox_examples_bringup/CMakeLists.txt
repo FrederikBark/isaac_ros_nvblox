@@ -25,6 +25,13 @@ ament_auto_find_build_dependencies()
 install(DIRECTORY config launch
   DESTINATION share/${PROJECT_NAME})
 
+# Synthetic multi-modal (LiDAR + RGB + thermal) test data generator, the ground truth
+# evaluation of the resulting meshes and the automated benchmark (they import each other, so
+# they go to the same folder).
+install(PROGRAMS scripts/multimodal_test_data.py scripts/evaluate_multimodal_mesh.py
+  scripts/multimodal_benchmark.py
+  DESTINATION lib/${PROJECT_NAME})
+
 if(BUILD_TESTING)
   find_package(isaac_ros_test_cmake)
   find_package(ament_cmake_copyright REQUIRED)

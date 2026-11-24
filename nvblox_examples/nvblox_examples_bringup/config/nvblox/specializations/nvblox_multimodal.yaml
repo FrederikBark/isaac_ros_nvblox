@@ -1,0 +1,66 @@
+/**:
+  ros__parameters:
+    # Settings for the synthetic multi-modal test data (scripts/multimodal_test_data.py):
+    # Ouster OS0-64 like LiDAR + RGB camera + radiometric thermal camera.
+    # The modality inputs (pointcloud attributes vs. projected camera images) are selected by
+    # multimodal_example.launch.py.
+    global_frame: "odom"
+    pose_frame: "base_link"
+    voxel_size: 0.05
+    mapping_type: "static_tsdf"
+
+    # Inputs. use_color / use_thermal_camera / lidar_*_field are set by the launch file.
+    use_depth: false
+    use_lidar: true
+    num_lidars: 1
+    num_cameras: 1
+    num_thermal_cameras: 1
+
+    # Lidar settings
+    lidar_width: 512
+    lidar_height: 64
+    lidar_vertical_fov_rad: 1.5707963  # 90 deg, evenly spaced beams
+    lidar_min_valid_range_m: 0.3
+    use_non_equal_vertical_fov_lidar_params: false
+    use_lidar_motion_compensation: true
+    pointcloud2_timestamps_are_relative: true
+
+    # Pointcloud attributes (registered upstream, see the data generator).
+    # rgb: packed float, NaN where no color. temperature: centi-Kelvin, 0 where no temperature.
+    lidar_thermal_scale: 0.01
+    lidar_thermal_offset: -273.15
+    # Thermal camera: mono16 in centi-Kelvin.
+    thermal_image_scale: 0.01
+    thermal_image_offset: -273.15
+
+    # Integration rates (match the sensor rates of the test data).
+    integrate_lidar_rate_hz: 10.0
+    integrate_color_rate_hz: 5.0
+    integrate_thermal_rate_hz: 9.0
+
+    # Record camera keyframes for post coloring (~/colorize_mesh). Default directory:
+    # /tmp/nvblox_keyframes/<date_time>; about 40 MB for the 30 s test recording.
+    keyframes:
+      enable: true
+      min_translation_m: 0.2
+      min_rotation_deg: 10.0
+
+    # No map clearing in a single room.
+    map_clearing_radius_m: -1.0
+    esdf_slice_bounds_visualization_attachment_frame_id: "base_link"
+
+    # Visualization
+    layer_visualization_exclusion_radius_m: 15.0
+    layer_visualization_thermal_min: 15.0
+    layer_visualization_thermal_max: 45.0
+
+    static_mapper:
+      # Sharper color/thermal edges: weight appearance measurements by how well the voxel lies
+      # on the measured surface (see MultiModalLidar.MD, "Blur"). voxel_size: 0.03 sharpens
+      # further at higher cost.
+      projective_appearance_integrator_depth_sigma_vox: 0.5
+      lidar_projective_integrator_max_integration_distance_m: 15.0
+      projective_integrator_max_integration_distance_m: 8.0
+      esdf_slice_height: 0.3
+      esdf_slice_min_height: 0.1
+      esdf_slice_max_height: 1.0

@@ -170,6 +170,190 @@ Please visit the [Isaac ROS Documentation](https://nvidia-isaac-ros.github.io/re
 
 ---
 
+## Multi-Modal Mapping Demo (LiDAR + RGB + Thermal)
+
+This demo maps a room from LiDAR geometry and adds color and temperature to the map. It produces
+a color mesh and a thermal mesh. The thermal mesh stores the temperature in °C for each vertex.
+
+### Data
+
+The demo uses **synthetic** data from
+`nvblox_examples/nvblox_examples_bringup/scripts/multimodal_test_data.py`:
+
+- **Scene:** a 12 × 8 m lab built from simple shapes (boxes, cylinders, spheres).
+  - The lab contains windows, radiators, desks with a laptop and monitor, a server rack, a 3D
+    printer, a kettle, pipes, lamps, a plant and two people.
+  - Colors and temperatures are hand-picked plausible values, not measurements.
+- **Robot:** drives a 30 s loop through the lab.
+- **Sensors** (rays cast against the scene, with noise):
+  - LiDAR, OS0-64 like: 512 × 64 beams at 10 Hz. Per-point timestamps allow motion compensation.
+  - RGB camera: 424 × 240 at 5 Hz.
+  - Radiometric thermal camera: 320 × 256 at 9 Hz, `mono16` in centi-Kelvin.
+- **Pointcloud fields:** the LiDAR points also carry `rgb` and `temperature` fields, but only
+  where the cameras see them. This mimics an upstream camera-LiDAR fusion.
+
+Write a 30 s recording (mcap, about 300 MB, takes about 1 min):
+
+```bash
+ros2 run nvblox_examples_bringup multimodal_test_data.py \
+  --bag $ISAAC_ROS_WS/isaac_ros_assets/isaac_ros_nvblox/multimodal_lab
+```
+
+### Run
+
+```bash
+source $ISAAC_ROS_WS/install/setup.bash
+ros2 launch nvblox_examples_bringup multimodal_example.launch.py \
+  rosbag:=$ISAAC_ROS_WS/isaac_ros_assets/isaac_ros_nvblox/multimodal_lab \
+  modality_input:=both
+```
+
+Without `rosbag:=...`, the data is generated live. Live generation runs at about 0.4x real time
+and publishes its own `/clock`. Use `run_rviz:=False` to run without RViz.
+
+`modality_input` selects where color and temperature come from:
+
+| `modality_input` | Source of color / temperature | Inputs |
+|---|---|---|
+| `pointcloud` (default) | Per-point fields of the LiDAR cloud, written directly into the map | `rgb` (packed float, NaN = none) and `temperature` (raw, 0 = none) in the `PointCloud2` |
+| `camera` | Camera images projected onto the LiDAR geometry. Occlusion comes from the map, so no depth image is needed | RGB camera, thermal camera |
+| `both` | Both sources, fused into the same color and thermal layers | All of the above |
+
+### What you see
+
+The RViz view opens in frame `odom` with the ceiling cut away:
+
+- **Shown by default:** the thermal mesh (`/nvblox_node/thermal_mesh`, Turbo colormap from 15 to
+  45 °C) and the camera images.
+- **Available in the display list:** the color mesh (`/nvblox_node/mesh`), the thermal and color
+  voxel layers, and the LiDAR cloud.
+- **Gray mesh parts:** surfaces without a color or temperature observation. In this data, this
+  includes the middle of the floor, because the cameras look forward along the loop.
+
+Save the meshes as PLY, for example for MeshLab or CloudCompare:
+
+```bash
+ros2 service call /nvblox_node/save_ply nvblox_msgs/srv/FilePath "{file_path: '/tmp/multimodal'}"
+```
+
+The service writes the following files:
+
+- `ros2_mesh.ply`: the color mesh.
+- `ros2_thermal_mesh.ply`: vertex colors from the Turbo colormap, plus a `temperature` scalar per
+  vertex in °C, NaN where unobserved.
+
+### Post coloring
+
+The online meshes take one color or temperature per voxel, averaged over all views. Post
+coloring colors the final mesh instead from recorded camera keyframes. Each vertex is
+sampled in the keyframe images where it is visible, and the frontal, close and central views
+dominate.
+
+The demo config records keyframes (`keyframes.enable: true`) from the RGB and thermal cameras
+(`modality_input:=camera` or `both`). A new keyframe is taken after 0.2 m or 10° of camera
+motion and written to `/tmp/nvblox_keyframes/<date_time>` (`keyframes.directory`). After the
+playback, run:
+
+```bash
+ros2 service call /nvblox_node/colorize_mesh nvblox_msgs/srv/FilePath "{file_path: '/tmp/multimodal'}"
+```
+
+This writes `post_colored_mesh.ply` and `post_colored_thermal_mesh.ply`, in the same format as
+the `save_ply` meshes. Vertices that no keyframe sees keep their online value.
+
+- **Accuracy on the test data:** edge errors drop by about a third compared to the online meshes
+  (thermal: 2.4 → 1.65 °C, 95th percentile 24 → 9 °C).
+- **Runtime:** about 1 s.
+- **Score it:** `evaluate_multimodal_mesh.py /tmp/multimodal --color-mesh post_colored_mesh.ply
+  --thermal-mesh post_colored_thermal_mesh.ply`
+- **Tuning** (`post_coloring.*`):
+  - `max_view_angle_deg`: maximum angle between surface normal and viewing direction.
+  - `weight_exponent`: how strongly the best views dominate.
+  - `occlusion_tolerance_m`: how far a vertex may be behind the rendered surface and still count
+    as visible.
+
+### Compare with the ground truth
+
+The synthetic data has an exact ground truth. The evaluation script scores a `save_ply` folder:
+
+```bash
+ros2 run nvblox_examples_bringup evaluate_multimodal_mesh.py /tmp/multimodal
+```
+
+It reports coverage and errors for color and temperature. Errors are given overall and at edges
+(vertices near a boundary), where blur shows up. For comparison it also prints the error a
+perfect map would still have at the given voxel size (`--voxel-size`, default 0.05).
+
+The demo config enables `static_mapper.projective_appearance_integrator_depth_sigma_vox: 0.5`.
+This weights color and temperature measurements by how well each voxel lies on the measured
+surface, which reduces blur at edges. Smaller voxels (`voxel_size: 0.03`) sharpen further. See
+the "Blur at edges" section in [MultiModalLidar.MD](MultiModalLidar.MD) for the measurements.
+
+### Automated mesh benchmark
+
+The benchmark runs the whole chain without RViz for a list of configurations. For each one it
+starts nvblox, plays the recording, saves the meshes and scores them against the ground truth.
+Then it prints a comparison table:
+
+```bash
+ros2 run nvblox_examples_bringup multimodal_benchmark.py            # all runs, ~1 min each
+ros2 run nvblox_examples_bringup multimodal_benchmark.py --runs both,both_legacy
+ros2 run nvblox_examples_bringup multimodal_benchmark.py my_runs.yaml --output /tmp/bench
+```
+
+The runs are defined in
+`nvblox_examples/nvblox_examples_bringup/config/benchmark/multimodal_benchmark.yaml`:
+
+- `pointcloud`, `camera`, `both`: the demo config.
+- `*_legacy`: the previous fusion behavior, as a reference.
+- `both_3cm`: 3 cm voxels.
+
+Each run can have:
+
+- **`parameters`:** nvblox parameter overrides, e.g. `voxel_size` or `static_mapper.*`.
+- **`post_coloring: true`:** also record keyframes, call `~/colorize_mesh` and score the
+  post-colored meshes (extra table row `<run>/post`, metrics `post.*`).
+- **`limits`:** maximum (or `{min: ...}`) values for metrics from `results.json`, e.g.
+  `thermal.edge.mae`. If a limit is exceeded, the benchmark exits with code 1, so it can serve as
+  a regression check.
+
+The benchmark uses its own ROS domain (`--domain-id`, default 42), so it can run next to other
+ROS nodes. Results are written to the output folder:
+
+- `results.json` and `results.md`;
+- per run: the meshes, the parameter file and the logs.
+
+Besides the quality metrics, the table shows the cost per run:
+
+- `color ms` / `thermal ms`: mean time per color / thermal integration, from the nvblox timers;
+- `GPU MiB`: the GPU memory of nvblox_node at the end of the playback.
+
+### Using your own sensors
+
+The nvblox settings are in
+`nvblox_examples/nvblox_examples_bringup/config/nvblox/specializations/nvblox_multimodal.yaml`.
+
+**Pointcloud attributes**
+- `lidar_color_field`: name of the packed color field, e.g. `rgb` or `rgba`.
+- `lidar_thermal_field`: name of the temperature field.
+- `lidar_thermal_scale` / `lidar_thermal_offset`: convert raw values to °C. The defaults convert
+  centi-Kelvin.
+
+**Thermal camera**
+- `use_thermal_camera`: enables the thermal camera input.
+- Topics: `thermal_camera_<i>/image` and `thermal_camera_<i>/camera_info`.
+- `thermal_image_scale` / `thermal_image_offset`: convert raw values to °C. Supported image
+  encodings are `mono16`, `16UC1` and `32FC1`.
+
+**Visualization**
+- `layer_visualization_thermal_min` / `layer_visualization_thermal_max`: temperature range of the
+  colormap.
+
+Camera images must be rectified, because lens distortion is ignored. Implementation details and
+open points are in [MultiModalLidar.MD](MultiModalLidar.MD).
+
+---
+
 ## Packages
 
 * [`isaac_ros_nvblox`](https://nvidia-isaac-ros.github.io/repositories_and_packages/isaac_ros_nvblox/isaac_ros_nvblox/index.html)

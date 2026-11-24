@@ -1,0 +1,59 @@
+# Mesh benchmark on the synthetic multi-modal recording, see scripts/multimodal_benchmark.py.
+# Each run maps the recording with the demo config (nvblox_multimodal.yaml) plus `parameters`
+# and is scored against the ground truth. `limits` make the benchmark fail on regressions
+# (plain number = maximum; {min: x} for lower bounds). Metric names follow results.json, e.g.
+# thermal.edge.mae, thermal.coverage, color.edge.mae_gain_corrected.
+#
+# `post_coloring: true` also records camera keyframes, calls ~/colorize_mesh after the playback
+# and scores the post-colored meshes (row "<name>/post", metrics "post.*").
+#
+# Limits are about 15-20 % above the values measured on 2026-11-23 (5 cm voxels, RTX 3070):
+#   pointcloud: thermal edge 2.96 C, color edge 15.7, thermal coverage 36.6 %
+#   camera:     thermal edge 2.47 C, color edge 13.9, thermal coverage 36.3 %
+#   both:       thermal edge 2.62 C, color edge 14.6, thermal coverage 40.1 %
+runs:
+  # Demo config (depth agreement weighting, sigma 0.5 voxels).
+  - name: pointcloud
+    modality_input: pointcloud
+    limits:
+      thermal.edge.mae: 3.5
+      color.edge.mae_gain_corrected: 18.0
+      thermal.coverage: {min: 0.33}
+  - name: camera
+    modality_input: camera
+    post_coloring: true
+    limits:
+      thermal.edge.mae: 3.0
+      color.edge.mae_gain_corrected: 16.5
+      thermal.coverage: {min: 0.33}
+      post.thermal.edge.mae: 2.0             # measured 1.65
+      post.color.edge.mae_gain_corrected: 10.5  # measured 8.95
+  - name: both
+    modality_input: both
+    post_coloring: true
+    limits:
+      thermal.edge.mae: 3.2
+      color.edge.mae_gain_corrected: 17.0
+      thermal.coverage: {min: 0.36}
+      post.thermal.edge.mae: 2.0             # measured 1.67
+      post.color.edge.mae_gain_corrected: 10.5  # measured 8.88
+
+  # Reference: previous behavior (exponential filter, paint band = TSDF truncation). No limits.
+  - name: pointcloud_legacy
+    modality_input: pointcloud
+    parameters:
+      static_mapper.projective_appearance_integrator_depth_sigma_vox: -1.0
+  - name: camera_legacy
+    modality_input: camera
+    parameters:
+      static_mapper.projective_appearance_integrator_depth_sigma_vox: -1.0
+  - name: both_legacy
+    modality_input: both
+    parameters:
+      static_mapper.projective_appearance_integrator_depth_sigma_vox: -1.0
+
+  # Finer voxels (more memory and compute). Run with: --runs both_3cm
+  - name: both_3cm
+    modality_input: both
+    parameters:
+      voxel_size: 0.03
