@@ -174,6 +174,8 @@ void initializeNvbloxNodeParams(
   initParam<float>(node, &params->post_coloring_max_view_angle_deg, parameter_tree);
   initParam<float>(node, &params->post_coloring_weight_exponent, parameter_tree);
   initParam<float>(node, &params->post_coloring_occlusion_tolerance_m, parameter_tree);
+  initParam<bool>(node, &params->post_coloring_estimate_exposure, parameter_tree);
+  initParam<bool>(node, &params->post_coloring_estimate_vignetting, parameter_tree);
   initParam<int>(node, &params->lidar_width, parameter_tree);
   initParam<int>(node, &params->lidar_height, parameter_tree);
   initParam<int>(node, &params->tick_period_ms, parameter_tree);

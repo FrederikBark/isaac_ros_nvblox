@@ -261,9 +261,13 @@ ros2 service call /nvblox_node/colorize_mesh nvblox_msgs/srv/FilePath "{file_pat
 This writes `post_colored_mesh.ply` and `post_colored_thermal_mesh.ply`, in the same format as
 the `save_ply` meshes. Vertices that no keyframe sees keep their online value.
 
-- **Accuracy on the test data:** edge errors drop by about a third compared to the online meshes
-  (thermal: 2.4 → 1.65 °C, 95th percentile 24 → 9 °C).
-- **Runtime:** about 1 s.
+- **Exposure and vignetting:** before coloring, the service estimates a per-keyframe exposure
+  (thermal: offset) and the radial vignetting of each camera from the keyframes, and corrects
+  the samples. The service log prints the estimate.
+- **Accuracy on the test data:** edge errors drop by about 40 % compared to the online meshes
+  (thermal: 2.6 → 1.5 °C, 95th percentile 15 → 9 °C; color 14.8 → 7.4), and the colors have
+  the right brightness (without the calibration they were 9 % too dark).
+- **Runtime:** about 1.5 s.
 - **Score it:** `evaluate_multimodal_mesh.py /tmp/multimodal --color-mesh post_colored_mesh.ply
   --thermal-mesh post_colored_thermal_mesh.ply`
 - **Tuning** (`post_coloring.*`):
@@ -271,6 +275,7 @@ the `save_ply` meshes. Vertices that no keyframe sees keep their online value.
   - `weight_exponent`: how strongly the best views dominate.
   - `occlusion_tolerance_m`: how far a vertex may be behind the rendered surface and still count
     as visible.
+  - `estimate_exposure`, `estimate_vignetting`: the photometric calibration (both on by default).
 
 ### Compare with the ground truth
 

@@ -135,6 +135,16 @@ constexpr Param<float>::Description kPostColoringOcclusionToleranceMParamDesc{
   "Post coloring: a vertex counts as visible in a keyframe if it is at most this far behind the "
   "surface rendered from the map."};
 
+constexpr Param<bool>::Description kPostColoringEstimateExposureParamDesc{
+  "post_coloring.estimate_exposure", true,
+  "Post coloring: estimate a per-keyframe exposure (color) / offset (thermal) from the "
+  "keyframes and correct the samples."};
+
+constexpr Param<bool>::Description kPostColoringEstimateVignettingParamDesc{
+  "post_coloring.estimate_vignetting", true,
+  "Post coloring: estimate the radial vignetting (color: multiplicative, thermal: additive) "
+  "from the keyframes and correct the samples."};
+
 constexpr Param<int>::Description kNumLidarsParamDesc{
   "num_lidars", 1,
   "Number of lidars supported (number of pointcloud subscribers created). Lidar 0 subscribes "
@@ -497,6 +507,8 @@ public:
   Param<float> post_coloring_max_view_angle_deg{kPostColoringMaxViewAngleDegParamDesc};
   Param<float> post_coloring_weight_exponent{kPostColoringWeightExponentParamDesc};
   Param<float> post_coloring_occlusion_tolerance_m{kPostColoringOcclusionToleranceMParamDesc};
+  Param<bool> post_coloring_estimate_exposure{kPostColoringEstimateExposureParamDesc};
+  Param<bool> post_coloring_estimate_vignetting{kPostColoringEstimateVignettingParamDesc};
   Param<int> num_lidars{kNumLidarsParamDesc};
   Param<int> lidar_width{kLidarWidthParamDesc};
   Param<int> lidar_height{kLidarHeightParamDesc};

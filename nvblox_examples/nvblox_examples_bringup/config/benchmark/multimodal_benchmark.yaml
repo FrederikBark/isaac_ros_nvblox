@@ -26,8 +26,9 @@ runs:
       thermal.edge.mae: 3.0
       color.edge.mae_gain_corrected: 16.5
       thermal.coverage: {min: 0.33}
-      post.thermal.edge.mae: 2.0             # measured 1.65
-      post.color.edge.mae_gain_corrected: 10.5  # measured 8.95
+      post.thermal.edge.mae: 1.85            # measured 1.58
+      post.color.edge.mae_gain_corrected: 9.0   # measured 7.78
+      post.color.all.mae: 6.0                # measured 4.87 (brightness, i.e. photometric calibration)
   - name: both
     modality_input: both
     post_coloring: true
@@ -35,8 +36,9 @@ runs:
       thermal.edge.mae: 3.2
       color.edge.mae_gain_corrected: 17.0
       thermal.coverage: {min: 0.36}
-      post.thermal.edge.mae: 2.0             # measured 1.67
-      post.color.edge.mae_gain_corrected: 10.5  # measured 8.88
+      post.thermal.edge.mae: 1.85            # measured 1.53
+      post.color.edge.mae_gain_corrected: 9.0   # measured 7.36
+      post.color.all.mae: 6.0                # measured 4.78 (brightness, i.e. photometric calibration)
 
   # Reference: previous behavior (exponential filter, paint band = TSDF truncation). No limits.
   - name: pointcloud_legacy
@@ -51,6 +53,14 @@ runs:
     modality_input: both
     parameters:
       static_mapper.projective_appearance_integrator_depth_sigma_vox: -1.0
+  # Post coloring without the photometric calibration (exposure/vignetting). Measured
+  # 2026-11-24: post color MAE 12.0 (gain 1.09), thermal edge 1.65 C.
+  - name: both_uncalibrated
+    modality_input: both
+    post_coloring: true
+    parameters:
+      post_coloring.estimate_exposure: false
+      post_coloring.estimate_vignetting: false
 
   # Finer voxels (more memory and compute). Run with: --runs both_3cm
   - name: both_3cm

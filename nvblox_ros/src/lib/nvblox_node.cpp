@@ -1799,6 +1799,9 @@ void NvbloxNode::colorizeMesh(
       colorizer_params.max_view_angle_deg = node->params_.post_coloring_max_view_angle_deg;
       colorizer_params.weight_exponent = node->params_.post_coloring_weight_exponent;
       colorizer_params.occlusion_tolerance_m = node->params_.post_coloring_occlusion_tolerance_m;
+      PhotometricCalibrationParams photometric_params;
+      photometric_params.estimate_exposure = node->params_.post_coloring_estimate_exposure;
+      photometric_params.estimate_vignetting = node->params_.post_coloring_estimate_vignetting;
 
       const TsdfLayer & tsdf_layer = node->static_mapper_->tsdf_layer();
       const float truncation_distance_m =
@@ -1813,6 +1816,23 @@ void NvbloxNode::colorizeMesh(
                                                 << " keyframes: " << result.num_observed_vertices
                                                 << " of " << result.num_vertices
                                                 << " vertices observed.");
+          const PhotometricCalibration & calibration = result.calibration;
+          if (calibration.valid) {
+            float min_offset = 0.0F;
+            float max_offset = 0.0F;
+            for (const float offset : calibration.keyframe_offsets) {
+              min_offset = std::min(min_offset, offset);
+              max_offset = std::max(max_offset, offset);
+            }
+            RCLCPP_INFO_STREAM(
+              node->get_logger(), "  photometric calibration from " <<
+                calibration.num_observations << " observations of " << calibration.num_vertices <<
+                " vertices: keyframe offsets [" << min_offset << ", " << max_offset <<
+                "], vignetting at the image corner " <<
+                calibration.vignetting.sum() << ", residual sigma " <<
+                calibration.residual_sigma_before << " -> " << calibration.residual_sigma_after <<
+                " (" << (name == "color mesh" ? "log luminance" : "degC") << ")");
+          }
           if (result.num_failed_keyframes > 0) {
             RCLCPP_WARN_STREAM(
               node->get_logger(), result.num_failed_keyframes << " keyframes could not be read.");
@@ -1825,7 +1845,7 @@ void NvbloxNode::colorizeMesh(
         node->static_mapper_->color_mesh_layer().getMesh(cuda_stream);
       const PostColoringResult color_result = colorizeMeshFromKeyframes(
         keyframe_directory, tsdf_layer, truncation_distance_m, colorizer_params,
-        color_mesh.get());
+        photometric_params, color_mesh.get());
       report("color mesh", color_result);
       success &= io::outputColorMeshToPly(
         *color_mesh, output_directory + "/post_colored_mesh.ply");
@@ -1836,7 +1856,7 @@ void NvbloxNode::colorizeMesh(
         node->static_mapper_->thermal_mesh_layer().getMesh(cuda_stream);
       const PostColoringResult thermal_result = colorizeMeshFromKeyframes(
         keyframe_directory, tsdf_layer, truncation_distance_m, colorizer_params,
-        thermal_mesh.get());
+        photometric_params, thermal_mesh.get());
       if (thermal_result.num_keyframes > 0) {
         report("thermal mesh", thermal_result);
         success &= io::outputThermalMeshToPly(

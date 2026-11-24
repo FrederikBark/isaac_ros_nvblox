@@ -17,19 +17,20 @@ Paths below are relative to `src/isaac_ros_nvblox/`; `core/` is short for
 
 ## Implementation status
 
-Step 1 of the implementation order is done on `feature/multiModalLidar` (uncommitted). It
-covers color **and** thermal cameras:
+Step 1 of the implementation order and the exposure / vignetting compensation are done on
+`feature/multiModalLidar`. They cover color **and** thermal cameras:
 
 | Part | Status |
 |---|---|
 | Keyframe store | `core/include/nvblox/post_coloring/keyframe_store.h`: `KeyframeWriter`, `readKeyframes`, `loadKeyframeImage`. `keyframes.csv` holds the pose as a 3×4 matrix, the intrinsics and the image file. Color keyframes are PNG; thermal keyframes are raw float32 in °C (NaN = invalid) |
 | `MeshColorizer<Color / ScalarArray>` | `core/include/nvblox/post_coloring/mesh_colorizer.h`, one thread per vertex and keyframe, O(vertices) memory. Details below the table |
+| Photometric calibration | `core/include/nvblox/post_coloring/photometric_calibration.h`: per-keyframe exposure (color) / offset (thermal) and radial vignetting, estimated from the keyframes. Details below the table |
 | Shared entry point | `colorizeMeshFromKeyframes()` (`post_coloring.h`), meant for the ROS service and a later offline tool |
 | PLY output | `io::outputColorMeshToPly(ColorMesh)` and `io::outputThermalMeshToPly(ThermalMesh)`, for merged meshes |
 | ROS recorder | `nvblox_ros/keyframe_recorder.hpp`: pose-novelty selection, a host copy, a writer thread with a bounded queue (frames are dropped with a warning when it is full), and a budget. Hooks in `processColorImage` / `processThermalImage` |
 | ROS service | `~/colorize_mesh` (`FilePath`, output folder) writes `post_colored_mesh.ply` and `post_colored_thermal_mesh.ply` |
-| Parameters | `keyframes.{enable, directory, min_translation_m, min_rotation_deg, max_count}`, `post_coloring.{max_view_angle_deg, weight_exponent, occlusion_tolerance_m}` |
-| Tests | `core/tests/test_mesh_colorizer.cpp`: a sub-voxel checkerboard (online error 77 vs. post-colored 0), occlusion, NaN pixels, and a keyframe store round trip |
+| Parameters | `keyframes.{enable, directory, min_translation_m, min_rotation_deg, max_count}`, `post_coloring.{max_view_angle_deg, weight_exponent, occlusion_tolerance_m, estimate_exposure, estimate_vignetting}` |
+| Tests | `core/tests/test_mesh_colorizer.cpp`: a sub-voxel checkerboard (online error 77 vs. post-colored 0), occlusion, NaN pixels, a keyframe store round trip, the calibration estimator (known exposures and vignetting, 5 % outliers) and thermal keyframes with per-frame offsets and vignetting (error 0.134 → 0.003 °C) |
 | Benchmark | `post_coloring: true` per run in `multimodal_benchmark.yaml` |
 
 `MeshColorizer` per vertex and keyframe:
@@ -42,27 +43,47 @@ covers color **and** thermal cameras:
   - quality q = cos(view angle) · border falloff / max(1 m, distance);
   - weighted mean with weight q^`weight_exponent`.
 
-Results on the synthetic lab (5 cm voxels; color MAE gain-corrected; online → post colored):
+**Photometric calibration.** An observation y of vertex v in keyframe k is modeled as
+`y = c_k + f(r) + x_v` with `f(r) = a1 r² + a2 r⁴ + a3 r⁶`:
 
-| Mode | Color edge | Thermal edge (P95) | Color / thermal coverage |
-|---|---|---|---|
-| camera | 13.99 → 8.95 | 2.44 → 1.65 °C (23.8 → 9.2) | 52.3 → 56.3 % / 36.4 → 40.1 % |
-| both | 14.59 → 8.88 | 2.58 → 1.67 °C (15.9 → 9.2) | 56.4 → 57.1 % / 40.1 → 41.1 % |
+- y is the log luminance for color (c_k = log exposure, f = log vignetting, both
+  multiplicative) and the temperature for thermal (c_k = per-frame offset, e.g. after a
+  flat-field correction, f = radial offset of lens and housing);
+- r² is the squared distance from the principal point, normalized to about 1 in the corners. The
+  image center is the reference (f(0) = 0), and the c_k are fixed to mean zero;
+- a first pass collects the observations of up to `max_calibration_vertices` (20000) vertices,
+  with the same visibility tests as the coloring. Saturated and very dark color samples are
+  skipped;
+- the fit eliminates x_v per vertex and solves the offsets and the vignetting jointly, with
+  Huber reweighting against edges, occlusion errors and moving objects. If it does not reduce
+  the residuals, no correction is applied;
+- the second pass divides the color samples by exp(c_k + f(r)) and subtracts c_k + f(r) from
+  the temperatures.
 
-- **Runtime:** post coloring takes about 1 s for 134 keyframes (39 MB on disk).
-- **Remaining issue, brightness:** the post-colored colors are about 9 % too dark. They come only
-  from the camera images, which have vignetting in the test data. In `both` mode the online mesh
-  also uses the LiDAR colors and is darker by only about 4 %. Gain-corrected, the flat color error
-  is about equal (6.5 vs. 5.8).
-  - So exposure / vignetting compensation (open questions) matters for color.
-  - Temperatures are not affected.
+The cost grows with the square of the number of keyframes per modality (dense normal
+equations): fine for hundreds, slow for thousands of keyframes.
+
+Results on the synthetic lab (5 cm voxels, 2026-11-24; online → post colored, with calibration):
+
+| Mode | Color MAE (gain) | Color edge (gain-corr.) | Thermal MAE | Thermal edge (P95) | Color / thermal coverage |
+|---|---|---|---|---|---|
+| camera | 11.9 (1.083) → 4.87 (1.013) | 13.88 → 7.78 | 0.24 → 0.12 °C | 2.54 → 1.58 °C (23.9 → 9.2) | 52.3 → 56.4 % / 36.4 → 40.1 % |
+| both | 7.3 (1.037) → 4.78 (1.012) | 14.81 → 7.36 | 0.18 → 0.12 °C | 2.60 → 1.53 °C (15.4 → 9.1) | 56.3 → 57.0 % / 40.1 → 41.1 % |
+
+- **Calibration on the test data:** the estimated vignetting in the corner is −0.287 (log; the
+  generator uses ×(1 − 0.25 r²), i.e. −0.288) for color and +0.396 °C (generator: +0.4 °C) for
+  thermal. The exposures stay at about 0, as in the data.
+- **Without calibration** (`both_uncalibrated`): the post-colored colors were 9 % too dark (MAE
+  12.0, gain 1.09), the thermal MAE was 0.20 °C and the thermal edge MAE 1.65 °C.
+- **Runtime:** about 1.5 s for 134 keyframes (0.9 s without calibration; the keyframes are read
+  and rendered twice).
 
 Next steps:
 1. **Offline CLI** (`--map`, `--keyframes`, `--trajectory`). It also allows parameter sweeps on
    recorded keyframes without remapping.
-2. **Exposure / vignetting compensation.**
-3. **LiDAR thermal keyframes.**
-4. **Subdivision, then the texture atlas.**
+2. **LiDAR thermal keyframes.**
+3. **Subdivision, then the texture atlas.**
+4. Per-channel (white balance) exposure, if real data needs it.
 
 ---
 
@@ -445,8 +466,8 @@ one thread per triangle and `atomicMin` on the depth as in the LiDAR projection 
 - **Lens distortion:** `cameraFromMessage` ignores `D` (`image_conversions.cpp:29`), so
   keyframes must come from rectified topics (`image_rect`). Should distortion be supported
   instead?
-- **Exposure / white balance:** auto-exposure differs between keyframes. Per-keyframe gain
-  compensation (P4 step 6) may be needed even for per-vertex mode.
+- **Exposure / white balance:** per-keyframe exposure and vignetting are estimated (see
+  Implementation status). White balance changes (per-channel gains) are not modeled yet.
 - **Dynamic objects:** people in keyframes paint onto the static mesh. Possible fixes: median
   mode, or reusing the `MultiMapper` dynamic/human masks as keyframe masks.
 - **Thermal source:** is LiDAR-registered thermal the long-term source, or a thermal camera?
