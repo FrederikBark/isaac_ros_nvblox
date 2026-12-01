@@ -34,7 +34,7 @@ template<typename QueuedType>
 void NvbloxNode::processQueue(
   std::unique_ptr<std::list<QueuedType>> & queue_ptr, std::mutex * queue_mutex_ptr,
   ReadyCheckFunctionType<QueuedType> ready_check_function,
-  ProcessFunctionType<QueuedType> process_function)
+  ProcessFunctionType<QueuedType> process_function, bool requeue_on_failure)
 {
   timing::Timer ros_total_timer("ros/process_queue");
   if (queue_ptr->empty()) {
@@ -59,8 +59,18 @@ void NvbloxNode::processQueue(
   lock.unlock();
 
   // Process all items
+  std::vector<QueuedType> failed_items;
   for (auto item : items_to_process) {
-    process_function(item);
+    if (!process_function(item) && requeue_on_failure) {
+      failed_items.push_back(item);
+    }
+  }
+  if (!failed_items.empty()) {
+    lock.lock();
+    queue_ptr->insert(queue_ptr->begin(), failed_items.begin(), failed_items.end());
+    while (queue_ptr->size() > static_cast<size_t>(params_.maximum_input_queue_length)) {
+      queue_ptr->pop_front();
+    }
   }
 }
 

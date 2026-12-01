@@ -17,6 +17,7 @@
 
 #include "nvblox_ros/nvblox_node.hpp"
 
+#include <algorithm>
 #include <filesystem>
 
 #include <nvblox/post_coloring/post_coloring.h>
@@ -116,6 +117,7 @@ NvbloxNode::NvbloxNode(
 
   // Initialize the MultiMapper with the underlying dynamic/static mappers.
   initializeMultiMapper();
+  initializeCoarseMapper();
 
   if (params_.keyframes_enable) {
     KeyframeRecorderParams keyframe_params;
@@ -223,6 +225,102 @@ void NvbloxNode::initializeMultiMapper()
   //              and these handles wouldn't be needed.
   static_mapper_ = multi_mapper_.get()->background_mapper();
   dynamic_mapper_ = multi_mapper_.get()->foreground_mapper();
+}
+
+void NvbloxNode::initializeCoarseMapper()
+{
+  if (!params_.use_coarse_layer) {
+    return;
+  }
+  if (!hasTsdfLayer(static_mapper_->projective_layer_type())) {
+    RCLCPP_WARN(get_logger(), "use_coarse_layer needs a TSDF mapping type; coarse layer disabled.");
+    return;
+  }
+  // Same parameters as the static mapper, under coarse_mapper.*.
+  const std::string coarse_mapper_name = "coarse_mapper";
+  declareMapperParameters(coarse_mapper_name, this);
+  const MapperParams coarse_mapper_params = getMapperParamsFromROS(coarse_mapper_name, this);
+  // Few preallocated blocks: the coarse layer is small, and the mapper holds layers (feature,
+  // occupancy, ...) that it never uses.
+  BlockMemoryPoolParams pool_params(MemoryType::kDevice);
+  pool_params.num_preallocated_blocks = 16;
+  coarse_mapper_ = std::make_shared<Mapper>(
+    params_.coarse_voxel_size, pool_params, ProjectiveLayerType::kTsdf, cuda_stream_);
+  coarse_mapper_->setMapperParams(coarse_mapper_params);
+  coarse_mesh_marker_publisher_ =
+    create_publisher<visualization_msgs::msg::Marker>("~/coarse_mesh_marker", 1);
+  RCLCPP_INFO_STREAM(
+    get_logger(), "Coarse layer: voxel size " << params_.coarse_voxel_size.get() <<
+      " m (main " << params_.voxel_size.get() << " m), color " <<
+      (params_.coarse_integrate_color ? "on" : "off"));
+}
+
+std::shared_ptr<ColorMesh> NvbloxNode::coarseFillMesh(UpdateFullLayer update_full_layer)
+{
+  auto mesh = std::make_shared<ColorMesh>(MemoryType::kDevice);
+  if (!coarse_mapper_) {
+    return mesh;
+  }
+  timing::Timer timer("ros/coarse/fill_mesh");
+  coarse_mapper_->updateColorMesh(update_full_layer);
+  mesh = coarse_mapper_->color_mesh_layer().getMesh(*cuda_stream_);
+  // Keep the coarse surface only where the main TSDF has not observed the space (the voxels the
+  // main mesh is extracted from).
+  removeTrianglesObservedInLayer(
+    static_mapper_->tsdf_layer(), static_mapper_->color_mesh_integrator().min_weight(),
+    mesh.get(), *cuda_stream_);
+  return mesh;
+}
+
+std::shared_ptr<ColorMesh> NvbloxNode::combinedColorMesh()
+{
+  static_mapper_->updateColorMesh(UpdateFullLayer::kYes);
+  std::shared_ptr<ColorMesh> mesh = static_mapper_->color_mesh_layer().getMesh(*cuda_stream_);
+  if (coarse_mapper_) {
+    appendMesh(*coarseFillMesh(UpdateFullLayer::kYes), mesh.get(), *cuda_stream_);
+  }
+  return mesh;
+}
+
+void NvbloxNode::publishCoarseMesh()
+{
+  if (!coarse_mapper_ || coarse_mesh_marker_publisher_->get_subscription_count() == 0) {
+    return;
+  }
+  timing::Timer timer("ros/coarse/publish_mesh");
+  const std::shared_ptr<ColorMesh> mesh = coarseFillMesh(UpdateFullLayer::kNo);
+  const std::vector<Vector3f> vertices = mesh->vertices.toVectorAsync(*cuda_stream_);
+  const std::vector<Color> colors = mesh->vertex_appearances.toVectorAsync(*cuda_stream_);
+  const std::vector<int> triangles = mesh->triangles.toVectorAsync(*cuda_stream_);
+  cuda_stream_->synchronize();
+
+  visualization_msgs::msg::Marker marker;
+  marker.header.frame_id = params_.global_frame.get();
+  marker.header.stamp = get_clock()->now();
+  marker.ns = "coarse_mesh";
+  marker.id = 0;
+  marker.type = visualization_msgs::msg::Marker::TRIANGLE_LIST;
+  marker.action = visualization_msgs::msg::Marker::ADD;
+  marker.pose.orientation.w = 1.0;
+  marker.scale.x = marker.scale.y = marker.scale.z = 1.0;
+  marker.color.a = 1.0;
+  const bool has_colors = colors.size() == vertices.size();
+  marker.points.reserve(triangles.size());
+  marker.colors.reserve(triangles.size());
+  for (const int index : triangles) {
+    geometry_msgs::msg::Point point;
+    point.x = vertices[index].x();
+    point.y = vertices[index].y();
+    point.z = vertices[index].z();
+    marker.points.push_back(point);
+    std_msgs::msg::ColorRGBA color;
+    color.r = has_colors ? colors[index].r() / 255.0F : 0.6F;
+    color.g = has_colors ? colors[index].g() / 255.0F : 0.6F;
+    color.b = has_colors ? colors[index].b() / 255.0F : 0.6F;
+    color.a = 1.0F;
+    marker.colors.push_back(color);
+  }
+  coarse_mesh_marker_publisher_->publish(marker);
 }
 
 void NvbloxNode::subscribeToTopics()
@@ -708,6 +806,14 @@ void NvbloxNode::tick()
   }
 
   if (const rclcpp::Time now = this->get_clock()->now();
+    coarse_mapper_ &&
+    shouldProcess(now, publish_coarse_mesh_last_time_, params_.coarse_mesh_publish_rate_hz))
+  {
+    publishCoarseMesh();
+    publish_coarse_mesh_last_time_ = now;
+  }
+
+  if (const rclcpp::Time now = this->get_clock()->now();
     shouldProcess(now, publish_debug_vis_last_time_, params_.publish_debug_vis_rate_hz))
   {
     publishDebugVisualizations();
@@ -818,11 +924,16 @@ void NvbloxNode::processPointcloudQueue()
       return this->canTransform(
         pointcloud_msg.msg->header.frame_id, pointcloud_msg.msg->header.stamp);
     };
+  // With motion compensation a pointcloud also needs the pose at the scan end, which the
+  // ready check (pose at the header stamp) does not cover: retry such pointclouds instead of
+  // dropping them (matters when the poses lag behind the sensor data).
+  constexpr bool kRequeueOnFailure = true;
   processQueue<PointcloudMsg>(
     pointcloud_queue_,          // NOLINT
     &pointcloud_queue_mutex_,    // NOLINT
     message_ready,             // NOLINT
-    std::bind(&NvbloxNode::processLidarPointcloud, this, std::placeholders::_1));
+    std::bind(&NvbloxNode::processLidarPointcloud, this, std::placeholders::_1),
+    kRequeueOnFailure);
 }
 
 void NvbloxNode::processServiceRequestTaskQueue()
@@ -1107,7 +1218,16 @@ bool NvbloxNode::processDepthImage(const ImageTypeVariant & depth_msg)
   transform_timer.Stop();
   timing::Timer conversions_timer("ros/depth/conversions");
 
-  // Convert camera info message to camera object.
+  // Convert camera info message to camera object. Depth images are only supported from
+  // pinhole cameras.
+  if (depth_camera_info_msg->distortion_model == "double_sphere" ||
+    depth_camera_info_msg->distortion_model == "ds")
+  {
+    RCLCPP_ERROR_ONCE(
+      get_logger(), "Depth images from double sphere (fisheye) cameras are not supported yet. "
+      "Dropping them.");
+    return true;
+  }
   const Camera depth_camera_ = conversions::cameraFromMessage(*depth_camera_info_msg);
   Camera mask_camera;
   if (mask_img_opt) {
@@ -1311,8 +1431,12 @@ bool NvbloxNode::processColorImage(const ImageTypeVariant & color_msg)
 
   timing::Timer color_convert_timer("ros/color/conversion");
 
-  // Convert camera info message to camera object.
-  const Camera color_camera = conversions::cameraFromMessage(*color_camera_info_msg);
+  // Convert camera info message to camera model (pinhole or double sphere).
+  const std::optional<CameraModel> color_camera =
+    conversions::cameraModelFromMessage(*color_camera_info_msg, get_logger());
+  if (!color_camera) {
+    return true;  // Invalid camera info: drop the image.
+  }
 
   // Convert the color image.
   if (!conversions::colorImageFromImageBufferAsync(
@@ -1333,22 +1457,71 @@ bool NvbloxNode::processColorImage(const ImageTypeVariant & color_msg)
   }
   color_convert_timer.Stop();
 
+  const MonoImage * static_mask =
+    staticMaskFor(color_frame, color_image_.rows(), color_image_.cols());
+
+  // Validity mask of this image (segmentation_mask_type "valid", e.g. a robot self mask),
+  // combined with the static mask. With "foreground" the mask is a human mask (below).
+  const bool mask_is_validity = params_.segmentation_mask_type.get() == "valid";
+  const MonoImage * validity_mask = static_mask;
+  if (mask_img_opt && mask_is_validity) {
+    if (mask_image_.rows() != color_image_.rows() || mask_image_.cols() != color_image_.cols()) {
+      RCLCPP_ERROR_STREAM_THROTTLE(
+        get_logger(), *get_clock(), 10000, "The validity mask of " << color_frame << " is "
+                                                                   << mask_image_.cols() << "x"
+                                                                   << mask_image_.rows()
+                                                                   << ", the color image "
+                                                                   << color_image_.cols() << "x"
+                                                                   << color_image_.rows()
+                                                                   << ". Not using it.");
+    } else if (static_mask != nullptr) {
+      conversions::combineValidityMasksAsync(
+        mask_image_, *static_mask, &combined_mask_image_, *cuda_stream_);
+      validity_mask = &combined_mask_image_;
+    } else {
+      validity_mask = &mask_image_;
+    }
+  }
+
   if (keyframe_recorder_) {
+    if (static_mask != nullptr) {
+      keyframe_recorder_->recordMask(color_frame, *static_mask);
+    }
+    // Per-keyframe masks only when they change per image (the static one is stored once).
+    const MonoImage * keyframe_mask =
+      (mask_img_opt && mask_is_validity) ? validity_mask : nullptr;
     keyframe_recorder_->maybeRecord(
-      color_image_, T_L_C, color_camera, color_image_timestamp.nanoseconds(), color_frame,
-      *cuda_stream_);
+      color_image_, T_L_C, *color_camera, color_image_timestamp.nanoseconds(), color_frame,
+      *cuda_stream_, keyframe_mask);
   }
 
   // Integrate.
   timing::Timer color_integrate_timer("ros/color/integrate");
   timing::Rates::tick("ros/color");
 
-  if (mask_img_opt) {
-    multi_mapper_->integrateColor(
-      color_image_, mask_image_, T_L_C, color_camera);
-  } else {
-    multi_mapper_->integrateColor(color_image_, T_L_C, color_camera);
-  }
+  std::visit(
+    [&](const auto & camera) {
+      if (mask_img_opt && !mask_is_validity) {
+        // Foreground (human) mask.
+        multi_mapper_->integrateColor(color_image_, mask_image_, T_L_C, camera);
+      } else if (validity_mask != nullptr) {
+        multi_mapper_->integrateColor(
+          MaskedColorImageConstView(color_image_, ImageView<const uint8_t>(*validity_mask)),
+          T_L_C, camera);
+      } else {
+        multi_mapper_->integrateColor(color_image_, T_L_C, camera);
+      }
+      if (coarse_mapper_ && params_.coarse_integrate_color) {
+        timing::Timer coarse_timer("ros/color/integrate/coarse");
+        if (validity_mask != nullptr) {
+          coarse_mapper_->integrateColor(
+            MaskedColorImageConstView(color_image_, ImageView<const uint8_t>(*validity_mask)),
+            T_L_C, camera);
+        } else {
+          coarse_mapper_->integrateColor(color_image_, T_L_C, camera);
+        }
+      }
+    }, *color_camera);
 
   timing::Delays::tick(
     "ros/color_image_integration",
@@ -1358,6 +1531,49 @@ bool NvbloxNode::processColorImage(const ImageTypeVariant & color_msg)
   color_integrate_timer.Stop();
 
   return true;
+}
+
+const MonoImage * NvbloxNode::staticMaskFor(const std::string & frame_id, int rows, int cols)
+{
+  const std::string & directory = params_.static_image_mask_directory.get();
+  if (directory.empty()) {
+    return nullptr;
+  }
+  auto it = static_masks_.find(frame_id);
+  if (it == static_masks_.end()) {
+    std::optional<MonoImage> loaded;
+    std::string file_name = frame_id;
+    std::replace(file_name.begin(), file_name.end(), '/', '_');
+    const std::string path = directory + "/" + file_name + ".png";
+    MonoImage host_mask(MemoryType::kHost);
+    if (!std::filesystem::exists(path)) {
+      RCLCPP_INFO_STREAM(get_logger(), "No static image mask for " << frame_id << " (" << path << ").");
+    } else if (!io::readFromPng(path, &host_mask)) {
+      RCLCPP_ERROR_STREAM(get_logger(), "Could not read the static image mask " << path);
+    } else {
+      RCLCPP_INFO_STREAM(
+        get_logger(), "Using the static image mask " << path << " for " << frame_id << " ("
+                                                     << host_mask.cols() << "x"
+                                                     << host_mask.rows() << ").");
+      loaded.emplace(MemoryType::kDevice);
+      loaded->copyFrom(host_mask);
+    }
+    it = static_masks_.emplace(frame_id, std::move(loaded)).first;
+  }
+  if (!it->second.has_value()) {
+    return nullptr;
+  }
+  if (it->second->rows() != rows || it->second->cols() != cols) {
+    RCLCPP_ERROR_STREAM_THROTTLE(
+      get_logger(), *get_clock(), 10000, "The static image mask of " << frame_id << " is "
+                                                                     << it->second->cols() << "x"
+                                                                     << it->second->rows()
+                                                                     << ", but the images are "
+                                                                     << cols << "x" << rows
+                                                                     << ". Not using it.");
+    return nullptr;
+  }
+  return &it->second.value();
 }
 
 bool NvbloxNode::processThermalImage(const ImageTypeVariant & thermal_msg)
@@ -1402,7 +1618,11 @@ bool NvbloxNode::processThermalImage(const ImageTypeVariant & thermal_msg)
   transform_timer.Stop();
 
   timing::Timer thermal_convert_timer("ros/thermal/conversion");
-  const Camera thermal_camera = conversions::cameraFromMessage(*thermal_camera_info_msg);
+  const std::optional<CameraModel> thermal_camera =
+    conversions::cameraModelFromMessage(*thermal_camera_info_msg, get_logger());
+  if (!thermal_camera) {
+    return true;  // Invalid camera info: drop the image.
+  }
   if (!conversions::thermalImageFromImageBufferAsync(
       *thermal_img_ptr, params_.thermal_image_scale.get(), params_.thermal_image_offset.get(),
       &thermal_image_, get_logger(), *cuda_stream_))
@@ -1412,16 +1632,31 @@ bool NvbloxNode::processThermalImage(const ImageTypeVariant & thermal_msg)
   }
   thermal_convert_timer.Stop();
 
+  const MonoImage * static_mask =
+    staticMaskFor(thermal_frame, thermal_image_.rows(), thermal_image_.cols());
+
   if (keyframe_recorder_) {
+    if (static_mask != nullptr) {
+      keyframe_recorder_->recordMask(thermal_frame, *static_mask);
+    }
     keyframe_recorder_->maybeRecord(
-      thermal_image_, T_L_C, thermal_camera, thermal_image_timestamp.nanoseconds(),
+      thermal_image_, T_L_C, *thermal_camera, thermal_image_timestamp.nanoseconds(),
       thermal_frame, *cuda_stream_);
   }
 
   // Integrate. Occlusion is handled by sphere tracing the TSDF.
   timing::Timer thermal_integrate_timer("ros/thermal/integrate");
   timing::Rates::tick("ros/thermal");
-  multi_mapper_->integrateThermal(thermal_image_, T_L_C, thermal_camera);
+  std::visit(
+    [&](const auto & camera) {
+      if (static_mask != nullptr) {
+        multi_mapper_->integrateThermal(
+          MaskedThermalImageConstView(thermal_image_, ImageView<const uint8_t>(*static_mask)),
+          T_L_C, camera);
+      } else {
+        multi_mapper_->integrateThermal(thermal_image_, T_L_C, camera);
+      }
+    }, *thermal_camera);
 
   timing::Delays::tick(
     "ros/thermal_image_integration",
@@ -1493,6 +1728,10 @@ bool NvbloxNode::processLidarPointcloud(
     Lidar(
     lidar_intrinsics.width, lidar_intrinsics.height, lidar_intrinsics.min_valid_range_m,
     lidar_intrinsics.vertical_fov_rad);
+  lidar.linear_interpolation_max_allowable_difference_vox(
+    lidar_intrinsics.linear_interpolation_max_allowable_difference_vox);
+  lidar.nearest_interpolation_max_allowable_dist_to_ray_vox(
+    lidar_intrinsics.nearest_interpolation_max_allowable_dist_to_ray_vox);
 
   // We check that the pointcloud is consistent with this LiDAR model
   // NOTE(alexmillane): If the check fails we return true which indicates that
@@ -1551,25 +1790,37 @@ bool NvbloxNode::processLidarPointcloud(
     if (!transformer_.lookupTransformToGlobalFrame(
           target_frame, scan_end_timestamp, &maybe_T_L_S_scanEnd.value()))
     {
+      // Not available yet: the pointcloud is retried (see processPointcloudQueue).
       constexpr int kPublishPeriodMs = 1000;
-      RCLCPP_WARN_THROTTLE(
+      RCLCPP_DEBUG_THROTTLE(
         get_logger(), *get_clock(), kPublishPeriodMs,
-        "Could not look up transform at scan end time.");
+        "Could not look up transform at scan end time yet, retrying.");
       return false;
     }
   }
 
   // Integrate pointcloud
   timing::Timer lidar_integration_timer("ros/lidar/integration");
+  // Per lidar, so that the statistics show whether every lidar is integrated.
+  timing::Timer lidar_index_timer("ros/lidar/integration/lidar_" + std::to_string(lidar_index));
   multi_mapper_->integrateDepth(nvblox_pointcloud, T_L_C, lidar,
                                 use_lidar_motion_compensation, maybe_T_L_S_scanEnd,
                                 maybe_scan_duration_ms, update_time_ms);
+  if (coarse_mapper_) {
+    // The lidar interpolation thresholds are in voxels, i.e. metrically larger in the coarse
+    // layer: it bridges the gaps between sparse rays.
+    timing::Timer coarse_timer("ros/lidar/integration/coarse");
+    coarse_mapper_->integrateDepth(
+      nvblox_pointcloud, T_L_C, lidar, use_lidar_motion_compensation, maybe_T_L_S_scanEnd,
+      maybe_scan_duration_ms);
+  }
   timing::Delays::tick(
     "ros/pointcloud_integration",
     nvblox::Time(pointcloud_timestamp.nanoseconds()),
     nvblox::Time(now().nanoseconds()));
   newest_integrated_depth_time_ = std::max(pointcloud_timestamp, newest_integrated_depth_time_);
   integrate_lidar_last_times_[lidar_index] = pointcloud_timestamp;
+  lidar_index_timer.Stop();
   lidar_integration_timer.Stop();
 
   // Publish the depth frame created from the lidar pointcloud.
@@ -1831,7 +2082,7 @@ void NvbloxNode::colorizeMesh(
                 "], vignetting at the image corner " <<
                 calibration.vignetting.sum() << ", residual sigma " <<
                 calibration.residual_sigma_before << " -> " << calibration.residual_sigma_after <<
-                " (" << (name == "color mesh" ? "log luminance" : "degC") << ")");
+                " (" << (name == "thermal mesh" ? "degC" : "log luminance") << ")");
           }
           if (result.num_failed_keyframes > 0) {
             RCLCPP_WARN_STREAM(
@@ -1847,6 +2098,22 @@ void NvbloxNode::colorizeMesh(
         keyframe_directory, tsdf_layer, truncation_distance_m, colorizer_params,
         photometric_params, color_mesh.get());
       report("color mesh", color_result);
+      if (node->coarse_mapper_) {
+        // The coarse fill mesh, with the coarse TSDF for the occlusions (the main TSDF has not
+        // observed it), then merged.
+        const std::shared_ptr<ColorMesh> coarse_mesh =
+          node->coarseFillMesh(UpdateFullLayer::kYes);
+        const TsdfLayer & coarse_tsdf = node->coarse_mapper_->tsdf_layer();
+        const PostColoringResult coarse_result = colorizeMeshFromKeyframes(
+          keyframe_directory, coarse_tsdf,
+          node->coarse_mapper_->tsdf_integrator().get_truncation_distance_m(
+            coarse_tsdf.voxel_size()),
+          colorizer_params, photometric_params, coarse_mesh.get());
+        report("coarse fill mesh", coarse_result);
+        success &= io::outputColorMeshToPly(
+          *coarse_mesh, output_directory + "/post_colored_coarse_fill_mesh.ply");
+        appendMesh(*coarse_mesh, color_mesh.get(), cuda_stream);
+      }
       success &= io::outputColorMeshToPly(
         *color_mesh, output_directory + "/post_colored_mesh.ply");
 
@@ -1897,10 +2164,9 @@ void NvbloxNode::savePly(
       // If we get a full path, then write to that path.
       bool success = true;
       if (ends_with(service_request->file_path, ".ply")) {
-        // Make sure the mesh is computed
-        node->static_mapper_->updateColorMesh(UpdateFullLayer::kYes);
-        success = io::outputColorMeshLayerToPly(
-          node->static_mapper_->color_mesh_layer(), service_request->file_path);
+        // Main mesh (plus the coarse fill mesh, if any).
+        success = io::outputColorMeshToPly(
+          *node->combinedColorMesh(), service_request->file_path);
       } else {
         // If we get a partial path then output a bunch of stuff to a folder.
         success &= io::outputVoxelLayerToPly(
@@ -1909,11 +2175,15 @@ void NvbloxNode::savePly(
         success &= io::outputVoxelLayerToPly(
           node->static_mapper_->esdf_layer(),
           service_request->file_path + "/ros2_esdf.ply");
-        // The mesh is only updated when it is published, so compute it here.
-        node->static_mapper_->updateColorMesh(UpdateFullLayer::kYes);
-        success &= io::outputColorMeshLayerToPly(
-          node->static_mapper_->color_mesh_layer(),
-          service_request->file_path + "/ros2_mesh.ply");
+        // The mesh is only updated when it is published, so compute it here (plus the coarse
+        // fill mesh, also written alone: it is lower confidence).
+        success &= io::outputColorMeshToPly(
+          *node->combinedColorMesh(), service_request->file_path + "/ros2_mesh.ply");
+        if (node->coarse_mapper_) {
+          success &= io::outputColorMeshToPly(
+            *node->coarseFillMesh(UpdateFullLayer::kNo),
+            service_request->file_path + "/ros2_coarse_fill_mesh.ply");
+        }
         // Only export the thermal mesh if any temperatures were integrated.
         if (node->static_mapper_->thermal_layer().numBlocks() > 0) {
           node->static_mapper_->updateThermalMesh(UpdateFullLayer::kYes);
@@ -1967,6 +2237,12 @@ void NvbloxNode::saveMap(
       }
 
       service_response->success = node->static_mapper_->saveLayerCake(filename);
+      if (node->coarse_mapper_) {
+        // <name>_coarse.nvblx next to the main map.
+        const std::string coarse_filename =
+          filename.substr(0, filename.size() - std::string(".nvblx").size()) + "_coarse.nvblx";
+        service_response->success &= node->coarse_mapper_->saveLayerCake(coarse_filename);
+      }
       if (service_response->success) {
         RCLCPP_INFO_STREAM(node->get_logger(), "Output map to file to " << filename);
       } else {

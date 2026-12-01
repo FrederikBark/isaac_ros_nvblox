@@ -33,6 +33,41 @@ Camera cameraFromMessage(const sensor_msgs::msg::CameraInfo & camera_info)
   return camera;
 }
 
+std::optional<CameraModel> cameraModelFromMessage(
+  const sensor_msgs::msg::CameraInfo & camera_info, const rclcpp::Logger & logger)
+{
+  const std::string & model = camera_info.distortion_model;
+  if (model == "double_sphere" || model == "ds") {
+    if (camera_info.d.size() < 2) {
+      RCLCPP_ERROR_STREAM_ONCE(
+        logger, "Camera info of " << camera_info.header.frame_id << " has distortion model '"
+                                  << model << "' but D does not contain [xi, alpha].");
+      return std::nullopt;
+    }
+    const float alpha = static_cast<float>(camera_info.d[1]);
+    if (!(alpha >= 0.F && alpha <= 1.F) || camera_info.k[0] <= 0.0 || camera_info.k[4] <= 0.0) {
+      RCLCPP_ERROR_STREAM_ONCE(
+        logger, "Invalid double sphere camera info of " << camera_info.header.frame_id
+                                                        << " (alpha must be in [0, 1]).");
+      return std::nullopt;
+    }
+    return DoubleSphereCamera(
+      camera_info.k[0], camera_info.k[4], camera_info.k[2], camera_info.k[5],
+      static_cast<float>(camera_info.d[0]), alpha, camera_info.width, camera_info.height);
+  }
+  bool has_distortion = false;
+  for (const double coefficient : camera_info.d) {
+    has_distortion |= coefficient != 0.0;
+  }
+  if (has_distortion) {
+    RCLCPP_WARN_STREAM_ONCE(
+      logger, "Camera info of " << camera_info.header.frame_id << " has distortion ('" << model
+                                << "'), which nvblox ignores: it treats the images as "
+                                   "undistorted pinhole images. Use rectified images.");
+  }
+  return cameraFromMessage(camera_info);
+}
+
 // Convert image to GPU image
 bool colorImageFromImageMessageAsync(
   const sensor_msgs::msg::Image & image_msg,

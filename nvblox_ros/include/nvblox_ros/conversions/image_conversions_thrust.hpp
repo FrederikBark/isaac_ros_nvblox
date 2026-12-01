@@ -84,6 +84,12 @@ bool monoFromIntDeviceAsync(
   const CudaStream & cuda_stream);
 
 
+/// Combine two validity masks (> 0 = valid): out = 255 where both are valid, else 0.
+/// The masks must have the same size and be in device memory.
+void combineValidityMasksAsync(
+  const MonoImage & mask_a, const MonoImage & mask_b, MonoImage * combined,
+  const CudaStream & cuda_stream);
+
 }  // namespace conversions
 }  // namespace nvblox
 

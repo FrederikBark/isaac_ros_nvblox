@@ -28,6 +28,8 @@
 #include <sensor_msgs/msg/camera_info.hpp>
 #include <sensor_msgs/msg/image.hpp>
 
+#include <optional>
+
 #include <rclcpp/rclcpp.hpp>
 
 #include "nvblox_ros/conversions/image_conversions_thrust.hpp"
@@ -40,6 +42,16 @@ namespace conversions
 /// @param camera_info  InputROS message
 /// @returns Nvblox camera object
 Camera cameraFromMessage(const sensor_msgs::msg::CameraInfo & camera_info);
+
+/// Convert a camera info message to a camera model:
+///   - distortion_model "double_sphere" (or "ds") with D = [xi, alpha]:
+///     DoubleSphereCamera (fisheye, depth = range along the ray);
+///   - otherwise a pinhole Camera from K. Distortion coefficients are not
+///     applied (use rectified images); a warning is printed once if they are
+///     non-zero.
+/// @returns std::nullopt (with an error) for an invalid double sphere message.
+std::optional<CameraModel> cameraModelFromMessage(
+  const sensor_msgs::msg::CameraInfo & camera_info, const rclcpp::Logger & logger);
 
 /// Convert ROS image message to depth frame object
 ///

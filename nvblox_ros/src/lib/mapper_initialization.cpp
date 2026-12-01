@@ -206,6 +206,10 @@ void declareMapperParameters(const std::string & mapper_name, rclcpp::Node * nod
     mapper_name, kProjectiveAppearanceIntegratorSphereTracingRaySubsamplingFactorParamDesc, node);
   declareParameter<float>(
     mapper_name, kProjectiveAppearanceIntegratorDepthSigmaVoxParamDesc, node);
+  declareParameter<float>(
+    mapper_name, kProjectiveAppearanceIntegratorDistanceFalloffMParamDesc, node);
+  declareParameter<bool>(
+    mapper_name, kProjectiveAppearanceIntegratorTraceThroughUnobservedParamDesc, node);
   // ======= OCCUPANCY INTEGRATOR =======
   declareParameter<float>(mapper_name, kFreeRegionOccupancyProbabilityParamDesc, node);
   declareParameter<float>(mapper_name, kOccupiedRegionOccupancyProbabilityParamDesc, node);
@@ -351,6 +355,18 @@ MapperParams getMapperParamsFromROS(const std::string & mapper_name, rclcpp::Nod
     mapper_name, kProjectiveAppearanceIntegratorDepthSigmaVoxParamDesc.name,
     [&](auto value) {
       params.projective_integrator_params.projective_appearance_integrator_depth_sigma_vox = value;
+    }, node);
+  set_parameter<float>(
+    mapper_name, kProjectiveAppearanceIntegratorDistanceFalloffMParamDesc.name,
+    [&](auto value) {
+      params.projective_integrator_params.projective_appearance_integrator_distance_falloff_m =
+      value;
+    }, node);
+  set_parameter<bool>(
+    mapper_name, kProjectiveAppearanceIntegratorTraceThroughUnobservedParamDesc.name,
+    [&](auto value) {
+      params.projective_integrator_params
+      .projective_appearance_integrator_trace_through_unobserved = value;
     }, node);
   // invalid depth decay
   set_parameter<float>(

@@ -67,6 +67,13 @@ constexpr Param<bool>::Description kUseDepthParamDesc{"use_depth", true,
 constexpr Param<bool>::Description kUseSegmentationParamDesc{"use_segmentation", false,
   "Whether to integrate segmentation masks."};
 
+constexpr StringParam::Description kSegmentationMaskTypeParamDesc{
+  "segmentation_mask_type", "foreground",
+  "Meaning of the camera_<i>/mask images (use_segmentation): 'foreground' = foreground (e.g. "
+  "human) masks for the human mapping types; 'valid' = validity masks of the color images "
+  "(> 0 = valid pixel, e.g. a robot self mask), combined with static_image_mask_directory. "
+  "'valid' masks must have the size of the color images and are only used for color."};
+
 constexpr Param<bool>::Description kUseLidarParamDesc{
   "use_lidar", true, "Whether to integrate LiDAR scans."};
 
@@ -107,6 +114,13 @@ constexpr StringParam::Description kKeyframesDirectoryParamDesc{
   "Directory for the keyframes. Empty: /tmp/nvblox_keyframes/<date_time>. Existing keyframes in "
   "the directory are kept and used as well."};
 
+constexpr StringParam::Description kStaticImageMaskDirectoryParamDesc{
+  "static_image_mask_directory", "",
+  "Directory with static validity masks for color and thermal cameras: <frame_id>.png (mono8, "
+  "same size as the images, > 0 = valid), e.g. the image circle of a fisheye lens and the parts "
+  "of the robot in view. Masked pixels are neither integrated nor used for post coloring. "
+  "Empty: no masks."};
+
 constexpr Param<float>::Description kKeyframesMinTranslationMParamDesc{
   "keyframes.min_translation_m", 0.2F,
   "An image becomes a keyframe if its camera moved at least this far (or rotated at least "
@@ -144,6 +158,28 @@ constexpr Param<bool>::Description kPostColoringEstimateVignettingParamDesc{
   "post_coloring.estimate_vignetting", true,
   "Post coloring: estimate the radial vignetting (color: multiplicative, thermal: additive) "
   "from the keyframes and correct the samples."};
+
+constexpr Param<bool>::Description kUseCoarseLayerParamDesc{
+  "use_coarse_layer", false,
+  "Multi-resolution mapping: also integrate the lidar (and, with coarse_integrate_color, the "
+  "color cameras) into a coarse TSDF (voxel size coarse_voxel_size, parameters "
+  "coarse_mapper.*). Its mesh fills the space the main TSDF has not observed (gaps between "
+  "lidar rays, surfaces beyond the main range); published on ~/coarse_mesh_marker and merged "
+  "into ~/save_ply, ~/colorize_mesh and ~/save_map (<name>_coarse.nvblx)."};
+
+constexpr Param<float>::Description kCoarseVoxelSizeParamDesc{
+  "coarse_voxel_size", 0.15F,
+  "Voxel size of the coarse layer (use_coarse_layer)."};
+
+constexpr Param<bool>::Description kCoarseIntegrateColorParamDesc{
+  "coarse_integrate_color", true,
+  "Integrate the color cameras into the coarse layer too (online colors of the coarse mesh). "
+  "Otherwise only ~/colorize_mesh colors it."};
+
+constexpr Param<float>::Description kCoarseMeshPublishRateHzParamDesc{
+  "coarse_mesh_publish_rate_hz", 0.5F,
+  "Rate of ~/coarse_mesh_marker (the coarse mesh where the main TSDF is unobserved; only "
+  "computed with subscribers)."};
 
 constexpr Param<int>::Description kNumLidarsParamDesc{
   "num_lidars", 1,
@@ -219,6 +255,18 @@ constexpr Param<float>::Description kMaxAngleAboveZeroElevationRadParamDesc{
   "The angle above zero elevation of the highest beam (specified as a positive number in radians). "
   "Default is for the *Hesai PandarXT32*."};
 
+constexpr Param<float>::Description kLidarLinearInterpolationMaxAllowableDifferenceVoxParamDesc{
+  "lidar_linear_interpolation_max_allowable_difference_vox", 2.0F,
+  "Lidar depth lookup: linear interpolation between the 4 neighbouring pixels is only used if "
+  "their depths differ by at most this many voxels (prevents smearing over edges). Sparse "
+  "lidars (e.g. Livox) seen at grazing angles need larger values."};
+
+constexpr Param<float>::Description kLidarNearestInterpolationMaxAllowableDistToRayVoxParamDesc{
+  "lidar_nearest_interpolation_max_allowable_dist_to_ray_vox", 0.5F,
+  "Lidar depth lookup: if linear interpolation fails, the nearest pixel is used if the voxel is "
+  "at most this many voxels away from the pixel's ray. Coarse lidar images (large pixels at "
+  "long range) need larger values."};
+
 constexpr Param<bool>::Description kPointcloud2TimestampsAreRelative{
   "pointcloud2_timestamps_are_relative", true,
   "Whether per-point timestamps in PointCloud2 messages are treated as relative "
@@ -265,6 +313,8 @@ struct LidarIntrinsicsParams
   bool use_non_equal_vertical_fov{false};
   float min_angle_below_zero_elevation_rad{0.F};
   float max_angle_above_zero_elevation_rad{0.F};
+  float linear_interpolation_max_allowable_difference_vox{0.F};
+  float nearest_interpolation_max_allowable_dist_to_ray_vox{0.F};
 };
 
 // ======= VISUALIZATION PARAMS =======
@@ -480,6 +530,7 @@ public:
   Param<bool> use_thermal_camera{kUseThermalCameraParamDesc};
   Param<bool> use_depth{kUseDepthParamDesc};
   Param<bool> use_segmentation{kUseSegmentationParamDesc};
+  StringParam segmentation_mask_type{kSegmentationMaskTypeParamDesc};
   Param<bool> use_lidar{kUseLidarParamDesc};
   Param<bool> layer_visualization_undo_gamma_correction{
     kLayerVisualizationUndoGammaCorrectionParamDesc};
@@ -501,6 +552,7 @@ public:
   Param<float> thermal_image_offset{kThermalImageOffsetParamDesc};
   Param<bool> keyframes_enable{kKeyframesEnableParamDesc};
   StringParam keyframes_directory{kKeyframesDirectoryParamDesc};
+  StringParam static_image_mask_directory{kStaticImageMaskDirectoryParamDesc};
   Param<float> keyframes_min_translation_m{kKeyframesMinTranslationMParamDesc};
   Param<float> keyframes_min_rotation_deg{kKeyframesMinRotationDegParamDesc};
   Param<int> keyframes_max_count{kKeyframesMaxCountParamDesc};
@@ -509,6 +561,10 @@ public:
   Param<float> post_coloring_occlusion_tolerance_m{kPostColoringOcclusionToleranceMParamDesc};
   Param<bool> post_coloring_estimate_exposure{kPostColoringEstimateExposureParamDesc};
   Param<bool> post_coloring_estimate_vignetting{kPostColoringEstimateVignettingParamDesc};
+  Param<bool> use_coarse_layer{kUseCoarseLayerParamDesc};
+  Param<float> coarse_voxel_size{kCoarseVoxelSizeParamDesc};
+  Param<bool> coarse_integrate_color{kCoarseIntegrateColorParamDesc};
+  Param<float> coarse_mesh_publish_rate_hz{kCoarseMeshPublishRateHzParamDesc};
   Param<int> num_lidars{kNumLidarsParamDesc};
   Param<int> lidar_width{kLidarWidthParamDesc};
   Param<int> lidar_height{kLidarHeightParamDesc};
@@ -520,6 +576,10 @@ public:
   Param<float> lidar_min_valid_range_m{kLidarMinRangeM};
   Param<float> min_angle_below_zero_elevation_rad{kMinAngleBelowZeroElevationRadParamDesc};
   Param<float> max_angle_above_zero_elevation_rad{kMaxAngleAboveZeroElevationRadParamDesc};
+  Param<float> lidar_linear_interpolation_max_allowable_difference_vox{
+    kLidarLinearInterpolationMaxAllowableDifferenceVoxParamDesc};
+  Param<float> lidar_nearest_interpolation_max_allowable_dist_to_ray_vox{
+    kLidarNearestInterpolationMaxAllowableDistToRayVoxParamDesc};
 
   Param<float> esdf_slice_bounds_visualization_side_length{
     kEsdfSliceBoundsVisualizationSideLengthParamDesc};

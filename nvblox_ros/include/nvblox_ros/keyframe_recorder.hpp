@@ -23,6 +23,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -63,12 +64,18 @@ public:
   KeyframeRecorder & operator=(const KeyframeRecorder &) = delete;
 
   /// Record the image as keyframe if the camera moved enough (see KeyframeRecorderParams).
+  /// @param mask Optional validity mask of this image (e.g. a robot self mask), stored with
+  ///   the keyframe.
   void maybeRecord(
-    const ColorImage & image, const Transform & T_L_C, const Camera & camera,
-    int64_t stamp_ns, const std::string & frame_id, const CudaStream & cuda_stream);
+    const ColorImage & image, const Transform & T_L_C, const CameraModel & camera,
+    int64_t stamp_ns, const std::string & frame_id, const CudaStream & cuda_stream,
+    const MonoImage * mask = nullptr);
   void maybeRecord(
-    const ThermalImage & image, const Transform & T_L_C, const Camera & camera,
+    const ThermalImage & image, const Transform & T_L_C, const CameraModel & camera,
     int64_t stamp_ns, const std::string & frame_id, const CudaStream & cuda_stream);
+
+  /// Store the static validity mask of a camera with the keyframes (once per frame_id).
+  void recordMask(const std::string & frame_id, const MonoImage & mask);
 
   /// Wait until all queued keyframes are written.
   void flush();
@@ -83,13 +90,14 @@ private:
   {
     Keyframe keyframe;
     HostImage image;
+    std::optional<MonoImage> mask;
   };
 
   template<typename ImageType>
   void maybeRecordImpl(
     const ImageType & image, KeyframeModality modality, const Transform & T_L_C,
-    const Camera & camera, int64_t stamp_ns, const std::string & frame_id,
-    const CudaStream & cuda_stream);
+    const CameraModel & camera, int64_t stamp_ns, const std::string & frame_id,
+    const CudaStream & cuda_stream, const MonoImage * mask);
   void writerLoop();
 
   KeyframeRecorderParams params_;

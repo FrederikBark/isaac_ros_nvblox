@@ -153,6 +153,7 @@ void initializeNvbloxNodeParams(
   initParam<bool>(node, &params->use_thermal_camera, parameter_tree);
   initParam<bool>(node, &params->use_depth, parameter_tree);
   initParam<bool>(node, &params->use_segmentation, parameter_tree);
+  initStringParam(node, &params->segmentation_mask_type, parameter_tree);
   initParam<bool>(node, &params->use_lidar, parameter_tree);
   initParam<bool>(node, &params->use_non_equal_vertical_fov_lidar_params, parameter_tree);
   initParam<bool>(node, &params->print_timings_to_console, parameter_tree);
@@ -168,6 +169,7 @@ void initializeNvbloxNodeParams(
   initParam<float>(node, &params->thermal_image_offset, parameter_tree);
   initParam<bool>(node, &params->keyframes_enable, parameter_tree);
   initStringParam(node, &params->keyframes_directory, parameter_tree);
+  initStringParam(node, &params->static_image_mask_directory, parameter_tree);
   initParam<float>(node, &params->keyframes_min_translation_m, parameter_tree);
   initParam<float>(node, &params->keyframes_min_rotation_deg, parameter_tree);
   initParam<int>(node, &params->keyframes_max_count, parameter_tree);
@@ -176,6 +178,10 @@ void initializeNvbloxNodeParams(
   initParam<float>(node, &params->post_coloring_occlusion_tolerance_m, parameter_tree);
   initParam<bool>(node, &params->post_coloring_estimate_exposure, parameter_tree);
   initParam<bool>(node, &params->post_coloring_estimate_vignetting, parameter_tree);
+  initParam<bool>(node, &params->use_coarse_layer, parameter_tree);
+  initParam<float>(node, &params->coarse_voxel_size, parameter_tree);
+  initParam<bool>(node, &params->coarse_integrate_color, parameter_tree);
+  initParam<float>(node, &params->coarse_mesh_publish_rate_hz, parameter_tree);
   initParam<int>(node, &params->lidar_width, parameter_tree);
   initParam<int>(node, &params->lidar_height, parameter_tree);
   initParam<int>(node, &params->tick_period_ms, parameter_tree);
@@ -187,6 +193,10 @@ void initializeNvbloxNodeParams(
   initParam<float>(node, &params->lidar_min_valid_range_m, parameter_tree);
   initParam<float>(node, &params->min_angle_below_zero_elevation_rad, parameter_tree);
   initParam<float>(node, &params->max_angle_above_zero_elevation_rad, parameter_tree);
+  initParam<float>(
+    node, &params->lidar_linear_interpolation_max_allowable_difference_vox, parameter_tree);
+  initParam<float>(
+    node, &params->lidar_nearest_interpolation_max_allowable_dist_to_ray_vox, parameter_tree);
   initParam<bool>(node, &params->use_lidar_motion_compensation, parameter_tree);
   initParam<bool>(node, &params->pointcloud2_timestamps_are_relative, parameter_tree);
   initStringParam(node, &params->lidar_color_field, parameter_tree);
@@ -227,6 +237,14 @@ void initializeNvbloxNodeParams(
       node, prefix + "max_angle_above_zero_elevation_rad",
       params->max_angle_above_zero_elevation_rad,
       kMaxAngleAboveZeroElevationRadParamDesc.help_string, parameter_tree);
+    lidar.linear_interpolation_max_allowable_difference_vox = declareIndexedParam<float>(
+      node, prefix + "linear_interpolation_max_allowable_difference_vox",
+      params->lidar_linear_interpolation_max_allowable_difference_vox,
+      kLidarLinearInterpolationMaxAllowableDifferenceVoxParamDesc.help_string, parameter_tree);
+    lidar.nearest_interpolation_max_allowable_dist_to_ray_vox = declareIndexedParam<float>(
+      node, prefix + "nearest_interpolation_max_allowable_dist_to_ray_vox",
+      params->lidar_nearest_interpolation_max_allowable_dist_to_ray_vox,
+      kLidarNearestInterpolationMaxAllowableDistToRayVoxParamDesc.help_string, parameter_tree);
     params->lidar_intrinsics.push_back(lidar);
   }
   initParam<float>(node, &params->esdf_slice_bounds_visualization_side_length, parameter_tree);

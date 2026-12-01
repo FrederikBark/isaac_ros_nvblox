@@ -68,30 +68,32 @@ KeyframeRecorder::~KeyframeRecorder()
 }
 
 void KeyframeRecorder::maybeRecord(
-  const ColorImage & image, const Transform & T_L_C, const Camera & camera, int64_t stamp_ns,
-  const std::string & frame_id, const CudaStream & cuda_stream)
+  const ColorImage & image, const Transform & T_L_C, const CameraModel & camera, int64_t stamp_ns,
+  const std::string & frame_id, const CudaStream & cuda_stream, const MonoImage * mask)
 {
   if (params_.record_color) {
     maybeRecordImpl(
-      image, KeyframeModality::kColor, T_L_C, camera, stamp_ns, frame_id, cuda_stream);
+      image, KeyframeModality::kColor, T_L_C, camera, stamp_ns, frame_id, cuda_stream, mask);
   }
 }
 
 void KeyframeRecorder::maybeRecord(
-  const ThermalImage & image, const Transform & T_L_C, const Camera & camera, int64_t stamp_ns,
+  const ThermalImage & image, const Transform & T_L_C, const CameraModel & camera,
+  int64_t stamp_ns,
   const std::string & frame_id, const CudaStream & cuda_stream)
 {
   if (params_.record_thermal) {
     maybeRecordImpl(
-      image, KeyframeModality::kThermal, T_L_C, camera, stamp_ns, frame_id, cuda_stream);
+      image, KeyframeModality::kThermal, T_L_C, camera, stamp_ns, frame_id, cuda_stream,
+      nullptr);
   }
 }
 
 template<typename ImageType>
 void KeyframeRecorder::maybeRecordImpl(
   const ImageType & image, KeyframeModality modality, const Transform & T_L_C,
-  const Camera & camera, int64_t stamp_ns, const std::string & frame_id,
-  const CudaStream & cuda_stream)
+  const CameraModel & camera, int64_t stamp_ns, const std::string & frame_id,
+  const CudaStream & cuda_stream, const MonoImage * mask)
 {
   const std::string key = toString(modality) + "/" + frame_id;
   {
@@ -130,6 +132,11 @@ void KeyframeRecorder::maybeRecordImpl(
   // worker thread.
   ImageType host_image(MemoryType::kHost);
   host_image.copyFromAsync(image.rows(), image.cols(), image.dataConstPtr(), cuda_stream);
+  std::optional<MonoImage> host_mask;
+  if (mask != nullptr) {
+    host_mask.emplace(MemoryType::kHost);
+    host_mask->copyFromAsync(mask->rows(), mask->cols(), mask->dataConstPtr(), cuda_stream);
+  }
   cuda_stream.synchronize();
 
   Keyframe keyframe;
@@ -140,9 +147,16 @@ void KeyframeRecorder::maybeRecordImpl(
   keyframe.camera = camera;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    queue_.push_back(Job{keyframe, HostImage(std::move(host_image))});
+    queue_.push_back(Job{keyframe, HostImage(std::move(host_image)), std::move(host_mask)});
   }
   queue_condition_.notify_one();
+}
+
+void KeyframeRecorder::recordMask(const std::string & frame_id, const MonoImage & mask)
+{
+  if (!writer_->writeMask(frame_id, mask)) {
+    RCLCPP_WARN_STREAM(logger_, "Failed to write the mask of " << frame_id << " to " << directory_);
+  }
 }
 
 void KeyframeRecorder::writerLoop()
@@ -161,7 +175,10 @@ void KeyframeRecorder::writerLoop()
       writing_ = true;
     }
     const bool success = std::visit(
-      [&](const auto & image) {return writer_->write(job->keyframe, image);}, job->image);
+      [&](const auto & image) {
+        return writer_->write(
+          job->keyframe, image, job->mask.has_value() ? &job->mask.value() : nullptr);
+      }, job->image);
     if (!success) {
       RCLCPP_WARN_STREAM(logger_, "Failed to write keyframe to " << directory_);
     }

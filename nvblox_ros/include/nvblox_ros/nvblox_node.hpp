@@ -180,10 +180,22 @@ public:
   // Publish debug visualizations for rviz
   void publishDebugVisualizations();
 
+  // Multi-resolution mapping (use_coarse_layer).
+  void initializeCoarseMapper();
+  // Coarse mesh where the main TSDF is unobserved (empty without a coarse layer).
+  std::shared_ptr<ColorMesh> coarseFillMesh(UpdateFullLayer update_full_layer);
+  // Main color mesh plus the coarse fill mesh (if any).
+  std::shared_ptr<ColorMesh> combinedColorMesh();
+  void publishCoarseMesh();
+
   // Process data
   virtual bool processDepthImage(const ImageTypeVariant & depth_mask_msg);
   virtual bool processColorImage(const ImageTypeVariant & color_mask_msg);
   virtual bool processThermalImage(const ImageTypeVariant & thermal_msg);
+
+  /// Static validity mask of a camera frame from static_image_mask_directory (device memory),
+  /// or nullptr if there is none or its size does not match the image.
+  const MonoImage * staticMaskFor(const std::string & frame_id, int rows, int cols);
   virtual bool processLidarPointcloud(
     const PointcloudMsg & pointcloud_msg);
 
@@ -288,10 +300,14 @@ protected:
   /// it's ready to be processed
   /// @param process_function Function to process each ready item.
   template<typename QueuedType>
+  // If requeue_on_failure is true, items whose process function returns false (e.g. a
+  // transform needed during processing is not available yet) are put back at the front of
+  // the queue, in their order, and retried on the next call. The queue length limit still
+  // drops them eventually.
   void processQueue(
     std::unique_ptr<std::list<QueuedType>> & queue_ptr, std::mutex * queue_mutex_ptr,
     ReadyCheckFunctionType<QueuedType> ready_check_function,
-    ProcessFunctionType<QueuedType> process_function);
+    ProcessFunctionType<QueuedType> process_function, bool requeue_on_failure = false);
 
   // Declares a ROS parameter.
   // Calls the underlying method from rclcpp, but also adds the parameter and value to
@@ -503,6 +519,7 @@ protected:
   rclcpp::Time update_esdf_last_time_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
   rclcpp::Time publish_layer_last_time_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
   rclcpp::Time publish_debug_vis_last_time_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+  rclcpp::Time publish_coarse_mesh_last_time_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
   rclcpp::Time decay_tsdf_last_time_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
   rclcpp::Time decay_dynamic_occupancy_last_time_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
   rclcpp::Time clear_map_outside_radius_last_time_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
@@ -526,6 +543,9 @@ protected:
   // - TsdfLayer, FreespaceLayer, ColorLayer, EsdfLayer, MeshLayer
   std::shared_ptr<Mapper> static_mapper_;
   std::shared_ptr<Mapper> dynamic_mapper_;
+  // Coarse TSDF filling the space the static mapper has not observed (use_coarse_layer).
+  std::shared_ptr<Mapper> coarse_mapper_;
+  rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr coarse_mesh_marker_publisher_;
 
   // Various converters for ROS message generation.
   EsdfSlicer esdf_slicer_;
@@ -537,7 +557,11 @@ protected:
   ColorImage color_image_{MemoryType::kDevice};
   DepthImage depth_image_{MemoryType::kDevice};
   MonoImage mask_image_{MemoryType::kDevice};
+  // Per-image validity mask combined with the static mask.
+  MonoImage combined_mask_image_{MemoryType::kDevice};
   ThermalImage thermal_image_{MemoryType::kDevice};
+  // Static validity masks per camera frame (std::nullopt: no mask for this frame).
+  std::map<std::string, std::optional<MonoImage>> static_masks_;
   Image<conversions::Rgb> rgb_image_tmp_{MemoryType::kDevice};
 
   // Object for back projecting image to a pointcloud.

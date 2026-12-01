@@ -56,6 +56,12 @@ void expectIntrinsicsMatchGlobalParams(
     lidar.min_angle_below_zero_elevation_rad, params.min_angle_below_zero_elevation_rad.get());
   EXPECT_EQ(
     lidar.max_angle_above_zero_elevation_rad, params.max_angle_above_zero_elevation_rad.get());
+  EXPECT_EQ(
+    lidar.linear_interpolation_max_allowable_difference_vox,
+    params.lidar_linear_interpolation_max_allowable_difference_vox.get());
+  EXPECT_EQ(
+    lidar.nearest_interpolation_max_allowable_dist_to_ray_vox,
+    params.lidar_nearest_interpolation_max_allowable_dist_to_ray_vox.get());
 }
 
 void testParamSize(const int expected_param_size, const int actual_param_size)
@@ -94,7 +100,7 @@ TEST(BaseNodeParams, initialize) {
 }
 
 TEST(NvbloxNodeParams, initialize) {
-  constexpr size_t kExpectedParamSize = 2928;
+  constexpr size_t kExpectedParamSize = 3232;
   testParamSize(kExpectedParamSize, sizeof(NvbloxNodeParams));
 
   auto node = std::make_shared<rclcpp::Node>("node", rclcpp::NodeOptions());
@@ -126,6 +132,7 @@ TEST(NvbloxNodeParams, initialize) {
   testParam<float>(node.get(), params.integrate_thermal_rate_hz);
   testParam<bool>(node.get(), params.keyframes_enable);
   testStringParam(node.get(), params.keyframes_directory);
+  testStringParam(node.get(), params.static_image_mask_directory);
   testParam<float>(node.get(), params.keyframes_min_translation_m);
   testParam<float>(node.get(), params.keyframes_min_rotation_deg);
   testParam<int>(node.get(), params.keyframes_max_count);
@@ -134,8 +141,13 @@ TEST(NvbloxNodeParams, initialize) {
   testParam<float>(node.get(), params.post_coloring_occlusion_tolerance_m);
   testParam<bool>(node.get(), params.post_coloring_estimate_exposure);
   testParam<bool>(node.get(), params.post_coloring_estimate_vignetting);
+  testParam<bool>(node.get(), params.use_coarse_layer);
+  testParam<float>(node.get(), params.coarse_voxel_size);
+  testParam<bool>(node.get(), params.coarse_integrate_color);
+  testParam<float>(node.get(), params.coarse_mesh_publish_rate_hz);
   testParam<bool>(node.get(), params.layer_visualization_undo_gamma_correction);
   testParam<bool>(node.get(), params.use_segmentation);
+  testStringParam(node.get(), params.segmentation_mask_type);
 
   testParam<int>(node.get(), params.maximum_input_queue_length);
   testParam<int>(node.get(), params.back_projection_subsampling);
@@ -150,6 +162,8 @@ TEST(NvbloxNodeParams, initialize) {
   testParam<float>(node.get(), params.lidar_min_valid_range_m);
   testParam<float>(node.get(), params.min_angle_below_zero_elevation_rad);
   testParam<float>(node.get(), params.max_angle_above_zero_elevation_rad);
+  testParam<float>(node.get(), params.lidar_linear_interpolation_max_allowable_difference_vox);
+  testParam<float>(node.get(), params.lidar_nearest_interpolation_max_allowable_dist_to_ray_vox);
   testParam<bool>(node.get(), params.use_lidar_motion_compensation);
   testParam<bool>(node.get(), params.pointcloud2_timestamps_are_relative);
   testStringParam(node.get(), params.lidar_color_field);
@@ -214,6 +228,9 @@ TEST(NvbloxNodeParams, perLidarIntrinsics) {
   EXPECT_EQ(
     lidar_one.max_angle_above_zero_elevation_rad,
     params.max_angle_above_zero_elevation_rad.get());
+  EXPECT_EQ(
+    lidar_one.nearest_interpolation_max_allowable_dist_to_ray_vox,
+    params.lidar_nearest_interpolation_max_allowable_dist_to_ray_vox.get());
 }
 
 TEST(FuserNodeParams, initialize) {

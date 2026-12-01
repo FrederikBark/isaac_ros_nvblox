@@ -225,6 +225,29 @@ bool monoFromIntDeviceAsync(const uint8_t* ptr_device, const int height,
   return true;
 }
 
+struct BothValid
+{
+  __device__ uint8_t operator()(uint8_t a, uint8_t b) const
+  {
+    return (a > 0 && b > 0) ? 255 : 0;
+  }
+};
+
+void combineValidityMasksAsync(
+  const MonoImage & mask_a, const MonoImage & mask_b, MonoImage * combined,
+  const CudaStream & cuda_stream)
+{
+  CHECK_NOTNULL(combined);
+  CHECK_EQ(mask_a.rows(), mask_b.rows());
+  CHECK_EQ(mask_a.cols(), mask_b.cols());
+  maybeReallocateImage(combined, mask_a.rows(), mask_a.cols(), MemoryType::kDevice);
+  thrust::device_ptr<const uint8_t> a(mask_a.dataConstPtr());
+  thrust::device_ptr<const uint8_t> b(mask_b.dataConstPtr());
+  thrust::transform(
+    thrust::cuda::par.on(cuda_stream), a, a + mask_a.numel(), b, combined->dataPtr(),
+    BothValid());
+}
+
 }  // namespace conversions
 
 }  // namespace nvblox
