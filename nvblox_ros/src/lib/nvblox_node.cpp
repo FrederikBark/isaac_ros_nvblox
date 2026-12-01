@@ -270,6 +270,13 @@ std::shared_ptr<ColorMesh> NvbloxNode::coarseFillMesh(UpdateFullLayer update_ful
     static_mapper_->tsdf_layer(), static_mapper_->color_mesh_integrator().min_weight(),
     mesh.get(), *cuda_stream_, params_.coarse_fill_surface_radius);
   removeSmallComponents(params_.coarse_fill_min_component_area, mesh.get(), *cuda_stream_);
+  // Surfaces only seen from behind (lidar rays through windows, passages, foliage): no camera
+  // can color them.
+  const std::string drop = params_.coarse_fill_drop.get();
+  if (drop == "back_facing" || drop == "unseen") {
+    removeBackFacingTriangles(
+      coarse_viewpoints_, params_.coarse_fill_back_facing_angle_deg, mesh.get(), *cuda_stream_);
+  }
   return mesh;
 }
 
@@ -1814,6 +1821,13 @@ bool NvbloxNode::processLidarPointcloud(
     coarse_mapper_->integrateDepth(
       nvblox_pointcloud, T_L_C, lidar, use_lidar_motion_compensation, maybe_T_L_S_scanEnd,
       maybe_scan_duration_ms);
+    constexpr float kMinViewpointSpacingM = 0.5F;
+    const Vector3f position = T_L_C.translation();
+    if (coarse_viewpoints_.empty() ||
+      (coarse_viewpoints_.back() - position).norm() >= kMinViewpointSpacingM)
+    {
+      coarse_viewpoints_.push_back(position);
+    }
   }
   timing::Delays::tick(
     "ros/pointcloud_integration",
@@ -2111,6 +2125,24 @@ void NvbloxNode::colorizeMesh(
             coarse_tsdf.voxel_size()),
           colorizer_params, photometric_params, coarse_mesh.get());
         report("coarse fill mesh", coarse_result);
+        const std::string unseen_color = node->params_.coarse_fill_unseen_color.get();
+        int r = 0, g = 0, b = 0;
+        if (!unseen_color.empty()) {
+          if (std::sscanf(unseen_color.c_str(), "%d,%d,%d", &r, &g, &b) == 3) {
+            colorUnobservedVertices(
+              coarse_result.vertex_observed,
+              Color(static_cast<uint8_t>(r), static_cast<uint8_t>(g), static_cast<uint8_t>(b)),
+              coarse_mesh.get(), cuda_stream);
+          } else {
+            RCLCPP_WARN(
+              node->get_logger(), "coarse_fill_unseen_color must be \"r,g,b\", got \"%s\".",
+              unseen_color.c_str());
+          }
+        }
+        if (node->params_.coarse_fill_drop.get() == "unseen") {
+          removeTrianglesWithoutObservedVertex(
+            coarse_result.vertex_observed, coarse_mesh.get(), cuda_stream);
+        }
         success &= io::outputColorMeshToPly(
           *coarse_mesh, output_directory + "/post_colored_coarse_fill_mesh.ply");
         appendMesh(*coarse_mesh, color_mesh.get(), cuda_stream);

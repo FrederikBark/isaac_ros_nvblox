@@ -106,6 +106,9 @@ the other params files.
 | `coarse_mesh_publish_rate_hz` | `0.5` | Rate of `~/coarse_mesh_marker` (only computed with subscribers) |
 | `coarse_fill_surface_radius` | `0.15` | Coarse triangles with a main-layer surface within this radius (m) are dropped: no overlap at the seams, no fragments next to partly observed surfaces. 0: only triangles in voxels the main layer observed |
 | `coarse_fill_min_component_area` | `1.0` | Isolated coarse pieces smaller than this (m²) are dropped. 0: keep all |
+| `coarse_fill_drop` | `none` | Coarse surfaces no camera can color: `none` keeps all; `back_facing` drops triangles that face away from all sensor positions (nvblox_node: lidar positions ≥ 0.5 m apart; offline `post_color_mesh`: keyframe positions); `unseen` drops, in `~/colorize_mesh` and offline, the triangles no keyframe colors (live like `back_facing`) |
+| `coarse_fill_back_facing_angle_deg` | `90` | `back_facing`: a vertex faces a sensor position if the angle between its normal and the direction to it is at most this |
+| `coarse_fill_unseen_color` | `""` | `"r,g,b"`: in `~/colorize_mesh` and offline, color of the remaining fill vertices no keyframe colors (e.g. `"255,0,255"`); empty: they keep the online color |
 | `coarse_mapper.*` | core defaults | Mapper parameters of the coarse layer, same names as `static_mapper.*`. Unset values are the nvblox core defaults, **not** the `static_mapper` values; set at least the integration distances (the example uses 30 m) |
 
 Outputs:
@@ -118,13 +121,25 @@ Outputs:
   `post_colored_coarse_fill_mesh.ply`;
 - offline: `post_color_mesh --map map.nvblx --coarse_map map_coarse.nvblx --keyframes ...`
   (flags `--coarse_mesh_min_weight`, `--coarse_fill_surface_radius`,
-  `--coarse_fill_min_component_area`) writes `<output>_coarse_fill.ply` and appends the fill.
+  `--coarse_fill_min_component_area`, `--coarse_fill_drop`, `--coarse_fill_back_facing_angle`,
+  `--coarse_fill_unseen_color`) writes `<output>_coarse_fill.ply` and appends the fill.
 
 Selection of the fill (`core/include/nvblox/mesh/multi_resolution_mesh.h`): a coarse triangle
 is dropped if the main-layer voxel at its centroid is observed (weight ≥ the mesh min weight)
 or a main-layer surface voxel (|distance| ≤ voxel size) lies within
 `coarse_fill_surface_radius`; then connected pieces below `coarse_fill_min_component_area` are
 dropped.
+
+Why parts of the fill stay uncolored (`tunnel_loop`, 2026-12-01): every uncolored fill vertex
+is inside the valid image of some keyframe, but 61 % are seen only from behind or edge-on from
+all camera positions. These are surfaces the lidar reached through windows, passages and
+foliage (inner side of façade walls, far side of tree crowns); the lidars are on the same robot,
+so they too saw them only from behind. The other 39 % face a camera but are hidden behind other
+surfaces in 98 % of those views. Better coloring cannot reach them; `coarse_fill_drop` and
+`coarse_fill_unseen_color` choose whether they are dropped, kept or marked. Counting all fill
+vertices no keyframe colors (44 %, including those with an online color), only 16 % face away
+from all keyframe positions; most are front-facing but hidden. So `back_facing` removes little
+(192 k → 186 k triangles), while `unseen` keeps only colored surfaces (127 k triangles).
 
 Limitations: no thermal fill; seams are left open (a gap of about the surface radius between
 the two meshes instead of overlap); coarse surfaces no keyframe sees stay gray; the fill looks

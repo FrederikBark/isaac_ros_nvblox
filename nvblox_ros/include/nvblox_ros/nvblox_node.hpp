@@ -520,6 +520,8 @@ protected:
   rclcpp::Time publish_layer_last_time_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
   rclcpp::Time publish_debug_vis_last_time_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
   rclcpp::Time publish_coarse_mesh_last_time_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+  // Lidar positions (at least 0.5 m apart) for the back-facing filter of the coarse fill.
+  std::vector<Vector3f> coarse_viewpoints_;
   rclcpp::Time decay_tsdf_last_time_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
   rclcpp::Time decay_dynamic_occupancy_last_time_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
   rclcpp::Time clear_map_outside_radius_last_time_ = rclcpp::Time(0, 0, RCL_ROS_TIME);

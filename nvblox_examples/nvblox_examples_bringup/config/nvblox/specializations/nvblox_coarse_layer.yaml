@@ -19,6 +19,14 @@
     coarse_fill_surface_radius: 0.15
     # Isolated coarse pieces smaller than this (m^2) are dropped.
     coarse_fill_min_component_area: 1.0
+    # Surfaces no camera can color (seen by the lidar only from behind, through windows or
+    # foliage, or hidden from the cameras): none | back_facing | unseen (unseen: drop what no
+    # keyframe colors, in ~/colorize_mesh). On tunnel_loop back_facing removes ~3 % of the fill,
+    # unseen ~34 %.
+    coarse_fill_drop: "none"
+    coarse_fill_back_facing_angle_deg: 90.0
+    # "r,g,b" to mark the fill vertices no keyframe colors in ~/colorize_mesh, e.g. "255,0,255".
+    coarse_fill_unseen_color: ""
 
     # Parameters of the coarse mapper (same names as static_mapper). Unset parameters take the
     # nvblox core defaults, not the static_mapper values, so set the ranges explicitly.

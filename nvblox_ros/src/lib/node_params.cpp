@@ -184,6 +184,9 @@ void initializeNvbloxNodeParams(
   initParam<float>(node, &params->coarse_mesh_publish_rate_hz, parameter_tree);
   initParam<float>(node, &params->coarse_fill_surface_radius, parameter_tree);
   initParam<float>(node, &params->coarse_fill_min_component_area, parameter_tree);
+  initStringParam(node, &params->coarse_fill_drop, parameter_tree);
+  initParam<float>(node, &params->coarse_fill_back_facing_angle_deg, parameter_tree);
+  initStringParam(node, &params->coarse_fill_unseen_color, parameter_tree);
   initParam<int>(node, &params->lidar_width, parameter_tree);
   initParam<int>(node, &params->lidar_height, parameter_tree);
   initParam<int>(node, &params->tick_period_ms, parameter_tree);

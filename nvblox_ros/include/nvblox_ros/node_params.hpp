@@ -192,6 +192,23 @@ constexpr Param<float>::Description kCoarseFillMinComponentAreaParamDesc{
   "Connected pieces of the coarse fill smaller than this area (m^2) are dropped (isolated "
   "fragments). 0: keep all."};
 
+constexpr StringParam::Description kCoarseFillDropParamDesc{
+  "coarse_fill_drop", "none",
+  "Coarse fill surfaces no camera can color. \"none\": keep all. \"back_facing\": drop "
+  "triangles that face away from all sensor positions (lidar scans; keyframes in "
+  "~/colorize_mesh), e.g. the inner side of walls the lidar saw through windows. \"unseen\": "
+  "in ~/colorize_mesh drop the triangles no keyframe colors (elsewhere like back_facing)."};
+
+constexpr Param<float>::Description kCoarseFillBackFacingAngleParamDesc{
+  "coarse_fill_back_facing_angle_deg", 90.0F,
+  "coarse_fill_drop back_facing: a vertex faces a sensor position if the angle between its "
+  "normal and the direction to the position is at most this."};
+
+constexpr StringParam::Description kCoarseFillUnseenColorParamDesc{
+  "coarse_fill_unseen_color", "",
+  "\"r,g,b\" (0..255): in ~/colorize_mesh, color of the coarse fill vertices no keyframe colors "
+  "(e.g. \"255,0,255\"). Empty: they keep the online color."};
+
 constexpr Param<int>::Description kNumLidarsParamDesc{
   "num_lidars", 1,
   "Number of lidars supported (number of pointcloud subscribers created). Lidar 0 subscribes "
@@ -578,6 +595,9 @@ public:
   Param<float> coarse_mesh_publish_rate_hz{kCoarseMeshPublishRateHzParamDesc};
   Param<float> coarse_fill_surface_radius{kCoarseFillSurfaceRadiusParamDesc};
   Param<float> coarse_fill_min_component_area{kCoarseFillMinComponentAreaParamDesc};
+  StringParam coarse_fill_drop{kCoarseFillDropParamDesc};
+  Param<float> coarse_fill_back_facing_angle_deg{kCoarseFillBackFacingAngleParamDesc};
+  StringParam coarse_fill_unseen_color{kCoarseFillUnseenColorParamDesc};
   Param<int> num_lidars{kNumLidarsParamDesc};
   Param<int> lidar_width{kLidarWidthParamDesc};
   Param<int> lidar_height{kLidarHeightParamDesc};
