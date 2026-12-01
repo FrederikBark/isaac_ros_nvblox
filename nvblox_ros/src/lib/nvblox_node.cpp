@@ -265,10 +265,11 @@ std::shared_ptr<ColorMesh> NvbloxNode::coarseFillMesh(UpdateFullLayer update_ful
   coarse_mapper_->updateColorMesh(update_full_layer);
   mesh = coarse_mapper_->color_mesh_layer().getMesh(*cuda_stream_);
   // Keep the coarse surface only where the main TSDF has not observed the space (the voxels the
-  // main mesh is extracted from).
+  // main mesh is extracted from) and has no surface nearby, and drop small isolated pieces.
   removeTrianglesObservedInLayer(
     static_mapper_->tsdf_layer(), static_mapper_->color_mesh_integrator().min_weight(),
-    mesh.get(), *cuda_stream_);
+    mesh.get(), *cuda_stream_, params_.coarse_fill_surface_radius);
+  removeSmallComponents(params_.coarse_fill_min_component_area, mesh.get(), *cuda_stream_);
   return mesh;
 }
 

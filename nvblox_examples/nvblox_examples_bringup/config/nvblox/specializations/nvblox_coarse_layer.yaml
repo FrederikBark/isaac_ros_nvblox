@@ -1,0 +1,34 @@
+/**:
+  ros__parameters:
+    # Optional coarse layer (multi-resolution mapping). Load this file after the base config and
+    # the sensor specialization, e.g. as an additional --params-file. Tested with a 5 cm main
+    # layer on the athena tunnel_loop recording (2 Livox lidars, fisheye color camera):
+    # GPU ~2.7 GB while mapping, peak 4.1 GB while saving; +1 ms per lidar scan. See
+    # PostMeshColoring.MD, "Coarse layer".
+    #
+    # A second TSDF at coarse_voxel_size integrates the same lidar scans (and the color cameras).
+    # The lidar interpolation limits are in voxels, so the coarse layer bridges gaps between
+    # rays that the main layer leaves open, and its range is set longer. Its mesh is used only
+    # where the main TSDF has no surface: it adds surfaces beyond the main range (upper floors,
+    # far walls) and fills parts the main layer saw too sparsely. It does not close all holes.
+    use_coarse_layer: true
+    coarse_voxel_size: 0.15
+    coarse_integrate_color: true
+    coarse_mesh_publish_rate_hz: 0.5
+    # Coarse triangles within this radius (m) of a main-layer surface are dropped (no overlap).
+    coarse_fill_surface_radius: 0.15
+    # Isolated coarse pieces smaller than this (m^2) are dropped.
+    coarse_fill_min_component_area: 1.0
+
+    # Parameters of the coarse mapper (same names as static_mapper). Unset parameters take the
+    # nvblox core defaults, not the static_mapper values, so set the ranges explicitly.
+    coarse_mapper:
+      projective_integrator_truncation_distance_vox: 4.0
+      projective_integrator_weighting_mode: "inverse_square_tsdf_distance_penalty"
+      projective_integrator_max_weight: 5.0
+      mesh_integrator_min_weight: 0.1
+      mesh_integrator_weld_vertices: true
+      lidar_projective_integrator_max_integration_distance_m: 30.0
+      projective_integrator_max_integration_distance_m: 30.0
+      projective_appearance_integrator_distance_falloff_m: 5.0
+      projective_appearance_integrator_depth_sigma_vox: 0.5

@@ -86,6 +86,50 @@ Next steps:
 4. Per-channel (white balance) exposure, if real data needs it.
 5. **TODO: photometric correction node** (see below).
 
+### Coarse layer (multi-resolution, optional)
+
+Off by default. A second TSDF mapper at a coarser voxel size (default 15 cm) runs next to the
+main layer (e.g. 5 cm). It integrates the same lidar scans and, optionally, the color cameras.
+Its mesh is used only where the main TSDF has no surface, so it adds surfaces the main layer
+does not have: beyond the main integration range (upper floors, far walls) and where the main
+layer saw a surface too sparsely (lower body of a parked van). It does not close all holes.
+
+Enable it with the example config
+`nvblox_examples_bringup/config/nvblox/specializations/nvblox_coarse_layer.yaml`, loaded after
+the other params files.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `use_coarse_layer` | `false` | Create the coarse mapper (needs a TSDF `mapping_type`) |
+| `coarse_voxel_size` | `0.15` | Voxel size of the coarse layer (m) |
+| `coarse_integrate_color` | `true` | Integrate the color cameras into the coarse layer (online colors of the fill) |
+| `coarse_mesh_publish_rate_hz` | `0.5` | Rate of `~/coarse_mesh_marker` (only computed with subscribers) |
+| `coarse_fill_surface_radius` | `0.15` | Coarse triangles with a main-layer surface within this radius (m) are dropped: no overlap at the seams, no fragments next to partly observed surfaces. 0: only triangles in voxels the main layer observed |
+| `coarse_fill_min_component_area` | `1.0` | Isolated coarse pieces smaller than this (m²) are dropped. 0: keep all |
+| `coarse_mapper.*` | core defaults | Mapper parameters of the coarse layer, same names as `static_mapper.*`. Unset values are the nvblox core defaults, **not** the `static_mapper` values; set at least the integration distances (the example uses 30 m) |
+
+Outputs:
+- `~/coarse_mesh_marker` (`visualization_msgs/Marker`, triangle list with vertex colors; gray
+  if the coarse layer has no colors): the coarse fill only;
+- `~/save_ply`: a `.ply` path gets the main mesh with the fill appended; a folder gets
+  `ros2_mesh.ply` (combined) and `ros2_coarse_fill_mesh.ply`;
+- `~/save_map` also writes `<name>_coarse.nvblx`;
+- `~/colorize_mesh` post-colors the fill too (occlusions from the coarse TSDF) and writes
+  `post_colored_coarse_fill_mesh.ply`;
+- offline: `post_color_mesh --map map.nvblx --coarse_map map_coarse.nvblx --keyframes ...`
+  (flags `--coarse_mesh_min_weight`, `--coarse_fill_surface_radius`,
+  `--coarse_fill_min_component_area`) writes `<output>_coarse_fill.ply` and appends the fill.
+
+Selection of the fill (`core/include/nvblox/mesh/multi_resolution_mesh.h`): a coarse triangle
+is dropped if the main-layer voxel at its centroid is observed (weight ≥ the mesh min weight)
+or a main-layer surface voxel (|distance| ≤ voxel size) lies within
+`coarse_fill_surface_radius`; then connected pieces below `coarse_fill_min_component_area` are
+dropped.
+
+Limitations: no thermal fill; seams are left open (a gap of about the surface radius between
+the two meshes instead of overlap); coarse surfaces no keyframe sees stay gray; the fill looks
+faceted at 15 cm.
+
 ### TODO: Multi-resolution mapping (coarse layer, optional texture and fine regions)
 
 Goal: fewer holes, longer range and readable details (signs, lettering), within the GPU budget
@@ -114,15 +158,13 @@ Plan, in priority order:
    closed later (skirts or a stitching pass). Coarse-only surface is flagged as low confidence
    and colored by post coloring. Configurable (`coarse_layer.enable`, voxel size, truncation,
    max range), off by default, documented.
-   **Status (v1, 2026-11-26):** implemented (`use_coarse_layer`, `coarse_voxel_size`,
-   `coarse_integrate_color`, `coarse_mesh_publish_rate_hz`, `coarse_mapper.*`; offline
-   `post_color_mesh --coarse_map`). Coarse triangles are dropped per triangle where the fine
-   TSDF voxel at the centroid is observed. Full bag at 15 cm: GPU peak 4.1 GB, +1 ms per scan.
-   Result of the visual comparison: it does not close all holes, but adds detail (van body,
-   upper floors above the 5 cm range, far walls). Open: scattered small fragments ("confetti")
-   on partly observed ground and overlap at the seams (test a neighborhood check against the
-   fine layer and a minimum component size), large uncolored coarse surfaces, blocky look,
-   no thermal fill, documentation.
+   **Status (2026-12-01):** implemented, see "Coarse layer" above. Full bag at 15 cm: GPU
+   ~2.7 GB while mapping, peak 4.1 GB while saving, +1 ms per scan. Visual comparison: it
+   does not close all holes, but adds detail (van body, upper floors above the 5 cm range,
+   far walls). v1 kept scattered fragments on partly observed ground and overlapped the main
+   mesh at the seams; the surface-radius test and the minimum piece area remove both
+   (244 k → 192 k fill triangles on `tunnel_loop`). Open: large uncolored coarse surfaces,
+   faceted look, open seams, no thermal fill.
 2. **Texture atlas (optional bonus feature).** Image patches of the best keyframe per mesh
    face group instead of one color per vertex (see P4): image resolution on flat surfaces
    (~1 cm at 6 m) at 5 cm geometry. Offline, in host memory. Output a textured mesh

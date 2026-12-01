@@ -181,6 +181,17 @@ constexpr Param<float>::Description kCoarseMeshPublishRateHzParamDesc{
   "Rate of ~/coarse_mesh_marker (the coarse mesh where the main TSDF is unobserved; only "
   "computed with subscribers)."};
 
+constexpr Param<float>::Description kCoarseFillSurfaceRadiusParamDesc{
+  "coarse_fill_surface_radius", 0.15F,
+  "Coarse triangles with a surface of the main TSDF within this radius (m) are dropped: there "
+  "the main mesh already covers the surface (no overlap at the seams, no fragments next to "
+  "partly observed surfaces). 0: only triangles in voxels the main TSDF observed are dropped."};
+
+constexpr Param<float>::Description kCoarseFillMinComponentAreaParamDesc{
+  "coarse_fill_min_component_area", 1.0F,
+  "Connected pieces of the coarse fill smaller than this area (m^2) are dropped (isolated "
+  "fragments). 0: keep all."};
+
 constexpr Param<int>::Description kNumLidarsParamDesc{
   "num_lidars", 1,
   "Number of lidars supported (number of pointcloud subscribers created). Lidar 0 subscribes "
@@ -565,6 +576,8 @@ public:
   Param<float> coarse_voxel_size{kCoarseVoxelSizeParamDesc};
   Param<bool> coarse_integrate_color{kCoarseIntegrateColorParamDesc};
   Param<float> coarse_mesh_publish_rate_hz{kCoarseMeshPublishRateHzParamDesc};
+  Param<float> coarse_fill_surface_radius{kCoarseFillSurfaceRadiusParamDesc};
+  Param<float> coarse_fill_min_component_area{kCoarseFillMinComponentAreaParamDesc};
   Param<int> num_lidars{kNumLidarsParamDesc};
   Param<int> lidar_width{kLidarWidthParamDesc};
   Param<int> lidar_height{kLidarHeightParamDesc};
