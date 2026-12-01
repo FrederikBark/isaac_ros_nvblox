@@ -86,6 +86,94 @@ Next steps:
 4. Per-channel (white balance) exposure, if real data needs it.
 5. **TODO: photometric correction node** (see below).
 
+### TODO: Multi-resolution mapping (coarse layer, optional texture and fine regions)
+
+Goal: fewer holes, longer range and readable details (signs, lettering), within the GPU budget
+(RTX 3070 8 GB; stay below 7 GB). **Decision (2026-11-25): the base resolution stays 5 cm.**
+
+Measurements on `tunnel_loop` (athena, 2026-11-25):
+
+| Run | Voxel | Lidars / range | Data | GPU peak |
+|---|---|---|---|---|
+| comparison run | 5 cm | both / 15 m | full bag (253 s) | 3.2 GB |
+| front HD | 3 cm | front / 12 m | full bag | 7.3 GB |
+| 2 cm trial | 2 cm | both / 8 m | 45 s (bag time 135–180 s) | 4.8 GB (+~1 GB per 15 s) |
+
+The TSDF grows with the carved free space, i.e. with (1/voxel size)³. The 2 cm trial gives
+sharper color edges but many small holes: at 6 m the Livox rays are ~10 cm apart, too sparse
+for 2 cm surfaces. Finer voxels alone therefore do not pay off.
+
+Plan, in priority order:
+
+1. **Coarse layer (next).** A second TSDF (and color) layer at 10–20 cm, integrated from the
+   same lidar scans with its own (larger) truncation distance and maximum range. At 15 cm it
+   costs ~1/27 of the 5 cm layer. It closes gaps between sparse lidar rays and maps farther
+   surfaces. Meshing: the 5 cm mesh wherever the fine layer has a surface, the coarse mesh
+   only where the fine layer has none (decided per coarse block, e.g. coarse block skipped if
+   the fine blocks it covers contain surface); seams between the two are accepted at first and
+   closed later (skirts or a stitching pass). Coarse-only surface is flagged as low confidence
+   and colored by post coloring. Configurable (`coarse_layer.enable`, voxel size, truncation,
+   max range), off by default, documented.
+   **Status (v1, 2026-11-26):** implemented (`use_coarse_layer`, `coarse_voxel_size`,
+   `coarse_integrate_color`, `coarse_mesh_publish_rate_hz`, `coarse_mapper.*`; offline
+   `post_color_mesh --coarse_map`). Coarse triangles are dropped per triangle where the fine
+   TSDF voxel at the centroid is observed. Full bag at 15 cm: GPU peak 4.1 GB, +1 ms per scan.
+   Result of the visual comparison: it does not close all holes, but adds detail (van body,
+   upper floors above the 5 cm range, far walls). Open: scattered small fragments ("confetti")
+   on partly observed ground and overlap at the seams (test a neighborhood check against the
+   fine layer and a minimum component size), large uncolored coarse surfaces, blocky look,
+   no thermal fill, documentation.
+2. **Texture atlas (optional bonus feature).** Image patches of the best keyframe per mesh
+   face group instead of one color per vertex (see P4): image resolution on flat surfaces
+   (~1 cm at 6 m) at 5 cm geometry. Offline, in host memory. Output a textured mesh
+   (glTF/OBJ, viewable in RViz mesh markers and Foxglove). Must be configurable (off by
+   default) and documented.
+3. **Mesh simplification + UV texturing (size reduction).** The 5 cm `tunnel_loop` mesh has
+   1.35 M vertices / 2.0 M triangles (134 MB ASCII PLY); most of it is flat walls and ground.
+   - quick win first: binary PLY (≈ 3× smaller) and, for sharing, glTF/`.glb` (optionally
+     Draco-compressed);
+   - weld the mesh across block borders (`MeshBlockLayer::getMesh` only welds per block),
+     then simplify with quadric edge collapse (QEM): error bound in meters (e.g. ≤ 1–2 cm),
+     keep boundaries and sharp edges, merge coplanar regions aggressively; run on the host
+     after mapping, also for the coarse fill;
+   - the color detail that per-vertex colors lose with fewer vertices moves into a texture:
+     UV-unwrap the simplified mesh (charts as in P4) and bake the atlas from the keyframes
+     (best view per chart, item 2) or, without keyframes, from the dense vertex colors of the
+     unsimplified mesh;
+   - target: an order of magnitude fewer triangles at the same visual detail; report size,
+     triangle count and geometric error (Hausdorff distance to the full mesh) per run;
+   - configurable (target error / triangle budget, texture resolution), off by default,
+     documented. The ROS mesh topics stay unchanged; this is an export / offline step.
+4. **Fine regions (later).** A small separate fine layer (e.g. 2 cm) allocated only inside
+   selected boxes (configuration, operator selection or a sign detector); memory ~ box volume
+   (a 4×4×3 m box at 2 cm ≈ 100 MB). Same mesh-selection and seam handling as the coarse
+   layer. Only worth it if fine *geometry* is needed; for readable signs the texture atlas is
+   the better tool.
+5. **Hole filling** beyond the coarse layer: TSDF extrapolation into unobserved voxels next to
+   observed surface, screened Poisson on the mesh, or camera depth (stereo between the
+   fisheyes, learned monocular depth). Filled surface flagged as low confidence.
+6. **Dynamic obstacles / dynamic object carving.** Moving objects (people, vehicles, doors)
+   must not stay in the map or in its colors:
+   - geometry: carve surfaces that later scans see through (free-space evidence along the
+     lidar rays), e.g. with nvblox's freespace layer / dynamic mapping
+     (`mapping_type: dynamic`), which so far targets depth cameras; check what works with
+     the Livox scans and how it interacts with the coarse layer (carve both layers);
+   - colors: keep dynamic objects out of the keyframes (dynamic / human masks of the
+     `MultiMapper` as keyframe masks, or the consensus pass), see "Dynamic objects" under
+     Open questions;
+   - parked objects that leave later (the van) are the hard case: they are static while
+     observed, so only revisits can remove them.
+7. **Full dynamic resolution — optional future investigation, high risk.** Per-region voxel
+   size in one structure (multi-level block hash, supereight/OpenVDB-style tree, marching
+   cubes transition cells). Changes the core data structure, all integrators and the meshing;
+   not planned while 1.–4. cover the needs. Not to be confused with 6. (dynamic objects).
+
+Tools for these tests (the scripts are still in the session scratchpad and should move to
+`nvblox_examples_bringup`): `post_color_mesh` loads only the TSDF and the appearance layer of the
+modality (peak 3.9 GB instead of > 7 GB for the 2 cm trial map); scratchpad scripts
+`run_xhd.sh` (bag segment + GPU watchdog: stops playback at 6.2 GB, kills nvblox at 6.9 GB)
+and `latch_static.py` (republishes the once-recorded static topics for mid-bag starts).
+
 ### TODO: Photometric correction node
 
 Today the calibration lives only inside `~/colorize_mesh`. It is estimated from the keyframes of
@@ -102,7 +190,11 @@ calibration to the live images of a camera, so that everything downstream gets c
 
 **Model:** the same as `photometric_calibration.h`, applied per pixel:
 
-- color: `I_corrected = I · exp(−(c_t + f(r)))` per channel;
+- color: `I_corrected = I · exp(−(c_t + f(r)))` per channel, followed by a fixed **white
+  balance** (per-channel gains `g_r, g_g, g_b`, or a 3x3 color matrix) from the calibration.
+  The athena fisheyes show a strong pink/purple tint (seen in `tunnel_loop`, 2026-11-24); the
+  training set calibration should estimate it, e.g. from gray/white surfaces (gray world over
+  the mesh, or a color chart in the training recording);
 - thermal: `T_corrected = T − (c_t + f(r))`;
 - `f(r) = a1 r² + a2 r⁴ + a3 r⁶`: fixed per camera and lens, from the calibration file;
 - `c_t`: exposure/offset of the current frame (see below);

@@ -16,7 +16,74 @@ multi-modal LiDAR work, except that thermal *camera* input (section 3, step r4) 
 Paths below are relative to `src/isaac_ros_nvblox/`; `core/` is short for
 `nvblox_ros/nvblox_core/nvblox/`.
 
-Status: **design only, nothing implemented.**
+Status: **color/thermal from double sphere cameras implemented** (2026-11-24), see
+"Implementation status" below. Depth images from double sphere cameras are not supported yet.
+
+## Implementation status
+
+Decisions taken (answers to section 6, from the athena `tunnel_loop` recording):
+
+- **Depth source:** none for the fisheyes. Geometry comes from the LiDARs; color is projected
+  onto the TSDF by sphere tracing with the DS model (c4 first, depth from DS later).
+- **`CameraInfo` producer:** the robot publishes `extended_image_geometry_msgs/ExtendedCameraInfo`
+  once per camera (`camera_model: "ds"`, `intrinsics = [xi, alpha, fx, fy, cx, cy]`, an image
+  circle mask), and JPEG images with an empty `frame_id`. A relay node converts this to the
+  primary path of D3 (`distortion_model: "double_sphere"`, `D = [xi, alpha]`); `nvblox_ros`
+  does not depend on the robot-specific message.
+- **Resolution:** the 3840x3032 images are decoded at 1/4 (960x752 after cropping to a multiple
+  of 8, so the sphere tracing subsampling of 4 divides the size). xi and alpha do not scale.
+
+| Part | Where |
+|---|---|
+| Sensor `DoubleSphereCamera` (c1): projection, unprojection (unit rays, zero outside the valid region; rays that would not project back are rejected, so both directions are consistent), range depth, `getViewAABB` from a 33x33 ray grid (FoV > 180 deg), `maxViewAngle`, `scaled()` | `core/include/nvblox/sensors/double_sphere_camera.h`, `.../impl/double_sphere_camera_impl.h`, `core/src/sensors/double_sphere_camera.cpp` |
+| `CameraModel = std::variant<Camera, DoubleSphereCamera>` | `core/include/nvblox/sensors/camera_model.h` |
+| Instantiation (c2): `NVBLOX_INSTANTIATE_SENSOR`, appearance `integrateFrame` for color/feature/thermal | `core/src/integrators/instantiations/double_sphere_camera_inst.cu`, `projective_appearance_integrator.cu` |
+| Generic projection block selection (c3): sensor depth instead of z, `project()` result honoured, blocks closer than half a block diagonal always kept; `ViewpointCache` treats other sensor types as a miss instead of a CHECK failure (pinhole and fisheye feeding the same integrator) | `core/include/nvblox/integrators/internal/impl/view_calculator_impl.h` |
+| Sphere tracer templated on the sensor (c4): depth = `sensor.getDepth(t * ray)`, invalid rays give -1 | `core/include/nvblox/rays/sphere_tracer.h`, `core/src/rays/sphere_tracer.cu` |
+| Appearance integration: sphere tracing for every `kCamera` sensor | `projective_appearance_integrator.cu` |
+| Post coloring: `MeshColorizer::addKeyframe/collectObservations` templated on the camera, optional static mask, occlusion test with the sensor depth; keyframes store the model (`keyframes.csv` columns `model, xi, alpha`, old files read as pinhole) and `masks/<frame_id>.png` | `core/.../post_coloring/*` |
+| `MultiMapper::integrateColor/integrateThermal` with a validity mask | `multi_mapper.h` |
+| ROS (r1, r3): `conversions::cameraModelFromMessage` (`double_sphere`/`ds` with `D = [xi, alpha]`, warning once for ignored pinhole distortion), `std::visit` in color and thermal processing, depth from DS rejected with an error | `nvblox_ros/src/lib/conversions/image_conversions.cpp`, `nvblox_node.cpp` |
+| Static masks: `static_image_mask_directory` with `<frame_id>.png` (> 0 = valid), used for integration and stored with the keyframes | `node_params.hpp`, `nvblox_node.cpp` |
+| Relay `fisheye_camera_relay.py`: `ExtendedCameraInfo` + compressed image -> `Image` + `CameraInfo` (double_sphere), reduced JPEG decoding, frame id, mask file (image circle + optional robot mask) | `nvblox_examples_bringup/scripts/` |
+| `fisheye_self_mask.py`: robot self mask from the temporal variation of exposure-normalized images | `nvblox_examples_bringup/scripts/` |
+| Tests: round trip (incl. rays beyond 90 deg), field of view limits, pinhole special case, scaling, view AABB containment, mapping in a room (sphere-traced range vs. truth: median 1.5 cm, 41k of 54k pixels beyond 90 deg; floor/wall colors 100 % correct); keyframe store round trip with a DS camera and a mask | `core/tests/test_double_sphere_camera.cpp`, `test_mesh_colorizer.cpp` |
+
+Not done: depth images from DS cameras (r3 depth path, `depth_is_range`), the per-camera
+parameter override (r2), human/dynamic masks with DS cameras, Kannala-Brandt.
+
+Robot self masks: the flipper plates and the arm move relative to the cameras, so a static mask
+cannot remove them. Solved with `hector_depth_self_filter` (wideangle type), whose per-image
+`self_mask` nvblox uses as validity mask (`segmentation_mask_type: valid`). The arm is not
+always covered (e.g. back camera, keyframe 250 of `tunnel_loop`): check the
+`wideangle_self_filter_config.yaml` link list.
+
+### TODO: Feature-based fisheye calibration
+
+The athena fisheye calibration (`ExtendedCameraInfo`, the `front/back_wideangle_link` TF) is
+only roughly fitted. On `tunnel_loop` (2026-11-25) this is visible
+
+- at the stitching point between the front and the back camera, and
+- in the post-colored mesh: window and red sign colors shifted onto facades. The online mesh
+  hides it by averaging over many views; best-view post coloring exposes it.
+
+An automatic edge alignment of the mesh against single images (scratchpad experiment) was too
+noisy to estimate the error per camera, so a proper calibration is needed:
+
+1. **Intrinsics** (fx, fy, cx, cy, xi, alpha) per camera from a target recording (e.g. Kalibr
+   `ds-none` or Basalt), or refined from natural features.
+2. **Camera-camera extrinsics** front <-> back from features in the overlap of the two image
+   circles (the stitching region): match features (e.g. SuperPoint/LightGlue or ORB) in frames
+   taken at the same time, triangulate with the LiDAR depth, minimize the reprojection error
+   over the relative pose (and optionally xi, alpha, cx, cy).
+3. **Camera-LiDAR extrinsics**: refine against the LiDAR map, e.g. features tracked over
+   several keyframes and triangulated, aligned with the mesh; or mutual information between
+   image intensity and LiDAR intensity/depth edges.
+4. Validation: reprojection error of matched features between keyframes (target < 1 px at
+   960 px width), and the window/sign color shifts in the post-colored mesh.
+
+The keyframe store (images, masks, poses, intrinsics) and the saved map (`~/save_map`) already
+contain everything needed to run this offline (`post_color_mesh` loads both).
 
 ---
 
