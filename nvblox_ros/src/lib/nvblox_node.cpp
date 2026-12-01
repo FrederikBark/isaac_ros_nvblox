@@ -64,6 +64,12 @@ rclcpp::Time getTimestamp(const sensor_msgs::msg::Image & image)
   return rclcpp::Time(image.header.stamp.sec, image.header.stamp.nanosec, RCL_ROS_TIME);
 }
 
+// Encoding of the mesh PLY files (param mesh_ply_binary).
+io::PlyFormat meshPlyFormat(const NvbloxNodeParams & params)
+{
+  return params.mesh_ply_binary ? io::PlyFormat::kBinaryLittleEndian : io::PlyFormat::kAscii;
+}
+
 }  // namespace
 
 NvbloxNode::NvbloxNode(
@@ -2144,11 +2150,12 @@ void NvbloxNode::colorizeMesh(
             coarse_result.vertex_observed, coarse_mesh.get(), cuda_stream);
         }
         success &= io::outputColorMeshToPly(
-          *coarse_mesh, output_directory + "/post_colored_coarse_fill_mesh.ply");
+          *coarse_mesh, output_directory + "/post_colored_coarse_fill_mesh.ply",
+          meshPlyFormat(node->params_));
         appendMesh(*coarse_mesh, color_mesh.get(), cuda_stream);
       }
       success &= io::outputColorMeshToPly(
-        *color_mesh, output_directory + "/post_colored_mesh.ply");
+        *color_mesh, output_directory + "/post_colored_mesh.ply", meshPlyFormat(node->params_));
 
       // Thermal mesh (vertices without a keyframe keep the online temperature or NaN).
       node->static_mapper_->updateThermalMesh(UpdateFullLayer::kYes);
@@ -2162,7 +2169,7 @@ void NvbloxNode::colorizeMesh(
         success &= io::outputThermalMeshToPly(
           *thermal_mesh, output_directory + "/post_colored_thermal_mesh.ply",
           node->params_.layer_visualization_thermal_min.get(),
-          node->params_.layer_visualization_thermal_max.get());
+          node->params_.layer_visualization_thermal_max.get(), meshPlyFormat(node->params_));
       }
 
       if (success) {
@@ -2199,7 +2206,7 @@ void NvbloxNode::savePly(
       if (ends_with(service_request->file_path, ".ply")) {
         // Main mesh (plus the coarse fill mesh, if any).
         success = io::outputColorMeshToPly(
-          *node->combinedColorMesh(), service_request->file_path);
+          *node->combinedColorMesh(), service_request->file_path, meshPlyFormat(node->params_));
       } else {
         // If we get a partial path then output a bunch of stuff to a folder.
         success &= io::outputVoxelLayerToPly(
@@ -2211,11 +2218,12 @@ void NvbloxNode::savePly(
         // The mesh is only updated when it is published, so compute it here (plus the coarse
         // fill mesh, also written alone: it is lower confidence).
         success &= io::outputColorMeshToPly(
-          *node->combinedColorMesh(), service_request->file_path + "/ros2_mesh.ply");
+          *node->combinedColorMesh(), service_request->file_path + "/ros2_mesh.ply",
+          meshPlyFormat(node->params_));
         if (node->coarse_mapper_) {
           success &= io::outputColorMeshToPly(
             *node->coarseFillMesh(UpdateFullLayer::kNo),
-            service_request->file_path + "/ros2_coarse_fill_mesh.ply");
+            service_request->file_path + "/ros2_coarse_fill_mesh.ply", meshPlyFormat(node->params_));
         }
         // Only export the thermal mesh if any temperatures were integrated.
         if (node->static_mapper_->thermal_layer().numBlocks() > 0) {
@@ -2224,7 +2232,7 @@ void NvbloxNode::savePly(
             node->static_mapper_->thermal_mesh_layer(),
             service_request->file_path + "/ros2_thermal_mesh.ply",
             node->params_.layer_visualization_thermal_min.get(),
-            node->params_.layer_visualization_thermal_max.get());
+            node->params_.layer_visualization_thermal_max.get(), meshPlyFormat(node->params_));
         }
         if (isDynamicMapping(node->params_.mapping_type)) {
           success &= io::outputVoxelLayerToPly(

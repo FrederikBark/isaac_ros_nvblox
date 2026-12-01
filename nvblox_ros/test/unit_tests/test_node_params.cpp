@@ -100,7 +100,7 @@ TEST(BaseNodeParams, initialize) {
 }
 
 TEST(NvbloxNodeParams, initialize) {
-  constexpr size_t kExpectedParamSize = 3440;
+  constexpr size_t kExpectedParamSize = 3472;
   testParamSize(kExpectedParamSize, sizeof(NvbloxNodeParams));
 
   auto node = std::make_shared<rclcpp::Node>("node", rclcpp::NodeOptions());
@@ -148,6 +148,7 @@ TEST(NvbloxNodeParams, initialize) {
   testParam<float>(node.get(), params.coarse_fill_surface_radius);
   testParam<float>(node.get(), params.coarse_fill_min_component_area);
   testStringParam(node.get(), params.coarse_fill_drop);
+  testParam<bool>(node.get(), params.mesh_ply_binary);
   testParam<float>(node.get(), params.coarse_fill_back_facing_angle_deg);
   testStringParam(node.get(), params.coarse_fill_unseen_color);
   testParam<bool>(node.get(), params.layer_visualization_undo_gamma_correction);

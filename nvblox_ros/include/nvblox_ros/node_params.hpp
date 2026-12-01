@@ -192,6 +192,12 @@ constexpr Param<float>::Description kCoarseFillMinComponentAreaParamDesc{
   "Connected pieces of the coarse fill smaller than this area (m^2) are dropped (isolated "
   "fragments). 0: keep all."};
 
+constexpr Param<bool>::Description kMeshPlyBinaryParamDesc{
+  "mesh_ply_binary", true,
+  "Write the mesh PLY files of ~/save_ply and ~/colorize_mesh as binary little endian (~2x "
+  "smaller and faster; read by MeshLab, CloudCompare, Blender, Open3D). false: ASCII. The voxel "
+  "PLY files (TSDF, ESDF, freespace) stay ASCII."};
+
 constexpr StringParam::Description kCoarseFillDropParamDesc{
   "coarse_fill_drop", "none",
   "Coarse fill surfaces no camera can color. \"none\": keep all. \"back_facing\": drop "
@@ -596,6 +602,7 @@ public:
   Param<float> coarse_fill_surface_radius{kCoarseFillSurfaceRadiusParamDesc};
   Param<float> coarse_fill_min_component_area{kCoarseFillMinComponentAreaParamDesc};
   StringParam coarse_fill_drop{kCoarseFillDropParamDesc};
+  Param<bool> mesh_ply_binary{kMeshPlyBinaryParamDesc};
   Param<float> coarse_fill_back_facing_angle_deg{kCoarseFillBackFacingAngleParamDesc};
   StringParam coarse_fill_unseen_color{kCoarseFillUnseenColorParamDesc};
   Param<int> num_lidars{kNumLidarsParamDesc};

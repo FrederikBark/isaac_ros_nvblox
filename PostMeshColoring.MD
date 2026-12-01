@@ -187,8 +187,11 @@ Plan, in priority order:
    default) and documented.
 3. **Mesh simplification + UV texturing (size reduction).** The 5 cm `tunnel_loop` mesh has
    1.35 M vertices / 2.0 M triangles (134 MB ASCII PLY); most of it is flat walls and ground.
-   - quick win first: binary PLY (≈ 3× smaller) and, for sharing, glTF/`.glb` (optionally
-     Draco-compressed);
+   - quick win first: binary PLY — **done** (`tunnel_loop`: 148 MB → 68 MB, numpy load 2.9 s → 0.2 s): `io::PlyFormat::kBinaryLittleEndian` in
+     `PlyWriter` and the mesh output functions (core default stays ASCII); `nvblox_node`
+     param `mesh_ply_binary` (default `true`) for the mesh files of `~/save_ply` and
+     `~/colorize_mesh`, `post_color_mesh --binary_ply` (default `true`). Voxel PLY files (TSDF,
+     ESDF, freespace) stay ASCII. Later, for sharing: glTF/`.glb` (optionally Draco-compressed);
    - weld the mesh across block borders (`MeshBlockLayer::getMesh` only welds per block),
      then simplify with quadric edge collapse (QEM): error bound in meters (e.g. ≤ 1–2 cm),
      keep boundaries and sharp edges, merge coplanar regions aggressively; run on the host
