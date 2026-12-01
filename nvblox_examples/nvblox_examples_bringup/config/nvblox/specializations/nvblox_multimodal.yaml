@@ -45,8 +45,10 @@
       min_translation_m: 0.2
       min_rotation_deg: 10.0
 
-    # No map clearing in a single room.
+    # Persistent map: no map clearing and no TSDF decay (nvblox_base.yaml decays the TSDF at
+    # 5 Hz by 0.95, which removes surfaces that are not re-observed within seconds).
     map_clearing_radius_m: -1.0
+    decay_tsdf_rate_hz: 0.0
     esdf_slice_bounds_visualization_attachment_frame_id: "base_link"
 
     # Visualization

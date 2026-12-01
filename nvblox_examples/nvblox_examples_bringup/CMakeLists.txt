@@ -29,7 +29,7 @@ install(DIRECTORY config launch
 # evaluation of the resulting meshes and the automated benchmark (they import each other, so
 # they go to the same folder).
 install(PROGRAMS scripts/multimodal_test_data.py scripts/evaluate_multimodal_mesh.py
-  scripts/multimodal_benchmark.py
+  scripts/multimodal_benchmark.py scripts/fisheye_camera_relay.py scripts/fisheye_self_mask.py
   DESTINATION lib/${PROJECT_NAME})
 
 if(BUILD_TESTING)
