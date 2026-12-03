@@ -103,10 +103,12 @@ class TexturedMeshExporter(Node):
             min_component=p('min_component', 0.25).value, jpeg_quality=p('jpeg_quality', 85).value,
             gpu_gb=p('gpu_gb', 3.0).value, workers=p('workers', 6).value)
         self.write_glb = p('write_glb', False).value
-        # Interval mode: start an export every export_interval s (0 = only on request). With
-        # export_on_new_keyframes, only if nvblox recorded new keyframes since the last export
-        # (a robot standing still does not cost GPU time). Unchanged chunks keep their version,
-        # so receivers only get what changed.
+        # Interval mode: an export is due export_interval s after the END of the last export
+        # (automatic, ~/export or failed; at first: after node start), 0 = only on request. With
+        # export_on_new_keyframes, only if new keyframes arrived since the last export (a robot
+        # standing still costs no GPU time). Nothing is queued: while an export runs, ~/export
+        # returns success=false and the interval check skips. Unchanged chunks keep their
+        # version, so receivers only get what changed. ~/status shows next_export_in while idle.
         self.keyframe_source = p('keyframe_source', 'live').value      # live | nvblox
         self.export_interval = float(p('export_interval', 0.0).value)
         self.export_on_new_keyframes = bool(p('export_on_new_keyframes', True).value)
@@ -178,14 +180,22 @@ class TexturedMeshExporter(Node):
         self.publish_lock = threading.Lock()
         self.status = dict(state='idle')
         self.set_status(state='idle')
+        self.last_export_end = time.monotonic()
+        self.shown_countdown = None
         if self.export_interval > 0:
-            self.create_timer(self.export_interval, self.on_interval, callback_group=cb)
+            self.create_timer(1.0, self.on_interval, callback_group=cb)
         if self.export_dir:
             self.adopt(os.path.expanduser(self.export_dir))
 
     # ------------------------------------------------------------------------------ status
     def set_status(self, **kw):
-        self.status.update(kw)
+        if kw.get('state') == 'running':
+            self.status.pop('next_export_in', None)
+            self.status.pop('waiting_for', None)
+        self.status.update({k: v for k, v in kw.items() if v is not None})
+        for k, v in kw.items():
+            if v is None:
+                self.status.pop(k, None)
         self.status_pub.publish(String(data=json.dumps(self.status)))
 
     # ----------------------------------------------------------------------- live keyframes
@@ -292,17 +302,29 @@ class TexturedMeshExporter(Node):
         except OSError:
             return -1
 
+    def show_countdown(self, seconds, waiting_for=None):
+        value = (seconds, waiting_for)
+        if value != self.shown_countdown:      # publish only when the displayed value changes
+            self.shown_countdown = value
+            self.set_status(next_export_in=seconds, waiting_for=waiting_for)
+
     def on_interval(self):
         with self.lock:
             if self.running:
-                return
+                return                          # never queued: the next one counts from its end
+        remaining = self.export_interval - (time.monotonic() - self.last_export_end)
+        if remaining > 0:
+            self.show_countdown(int(np.ceil(remaining)))
+            return
         if self.export_on_new_keyframes:
             try:
                 count = self.current_keyframe_count()
             except Exception as e:  # noqa: BLE001  (nvblox not reachable)
                 self.get_logger().warning(f'interval export skipped: {e}', throttle_duration_sec=60.0)
+                self.show_countdown(0, 'keyframe source')
                 return
             if count <= 0 or count == self.last_keyframe_count:
+                self.show_countdown(0, 'new keyframes')
                 return
         with self.lock:
             if self.running:
@@ -405,6 +427,8 @@ class TexturedMeshExporter(Node):
         finally:
             with self.lock:
                 self.running = False
+                self.last_export_end = time.monotonic()
+                self.shown_countdown = None
 
     # ---------------------------------------------------------------------------- publish
     def adopt(self, directory):

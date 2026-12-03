@@ -60,9 +60,14 @@ GPU cap, ...).
 
 ## Triggering and prerequisites
 
-- **On request:** `~/export`. **Interval mode:** `export_interval` (s, 0 = off); with
-  `export_on_new_keyframes` (default) only when nvblox recorded new keyframes since the last
-  export. Unchanged chunks keep their version, so receivers only get what changed.
+- **On request:** `~/export`. **Interval mode:** `export_interval` (s, 0 = off): the next
+  automatic export is due `export_interval` s after the **end** of the last export (automatic,
+  requested or failed; at first after node start); with `export_on_new_keyframes` (default) only
+  when new keyframes arrived since the last export. While idle, `~/status` carries
+  `next_export_in` (s) and, when due but blocked, `waiting_for` ("new keyframes"). Unchanged
+  chunks keep their version, so receivers only get what changed.
+- **Nothing is queued:** while an export runs, `~/export` returns `success=false` ("an export is
+  already running") and the interval check skips; neither is remembered for later.
 - **nvblox must record keyframes:** `keyframes.enable: true`. For longer missions set
   `keyframes.directory` to a disk path: the default `/tmp/nvblox_keyframes/<date>` is RAM where
   `/tmp` is a tmpfs, keyframes grow for the whole mission (~3.2 MB per fisheye keyframe, ~3 GB/h
