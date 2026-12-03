@@ -56,6 +56,8 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/VoxelSerialized.msg"
   "msg/Index3D.msg"
   "msg/DistanceMapSlice.msg"
+  "msg/TexturedMeshChunk.msg"
+  "msg/TexturedMeshIndex.msg"
   DEPENDENCIES std_msgs geometry_msgs
 )
 
