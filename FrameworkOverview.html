@@ -1,0 +1,376 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<style>:root{color-scheme:light;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}body{margin:0;font:14px system-ui,sans-serif}img{max-width:100%}[hidden]{display:none!important}</style>
+<title>Multi-Modal nvblox Framework</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&family=Space+Grotesk:wght@500;600;700&display=swap">
+<style>
+/* Layout: one reading column; a system diagram, feature groups as status-coded lists, a roadmap lane diagram. */
+:root {
+  --bg: #f5f7f8; --surface: #ffffff; --fg: #17222a; --muted: #5b6b75; --line: #d5dde2;
+  --accent: #0e6b78;   /* geometry / lidar */
+  --thermal: #c4512a;  /* thermal modality */
+  --ok: #2f7d4a; --ok-bg: #e3f2e8;
+  --built: #1f5fa8; --built-bg: #e2ecf8;
+  --proto: #8a5a00; --proto-bg: #f7ecd6;
+  --plan: #5b6b75; --plan-bg: #eceff1;
+  --risk: #a3324a; --risk-bg: #f6e1e6;
+  --font-display: "Space Grotesk", "IBM Plex Sans", system-ui, sans-serif;
+  --font-body: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --bg: #0f161b; --surface: #16212a; --fg: #e3eaee; --muted: #93a4ae; --line: #2a3a45;
+  --accent: #4fb3c1; --thermal: #ec8358;
+  --ok: #7cc995; --ok-bg: #18301f; --built: #8cb8ec; --built-bg: #172a40;
+  --proto: #e3b55c; --proto-bg: #33270f; --plan: #a3b2bb; --plan-bg: #222f38; --risk: #ec8ea2; --risk-bg: #3a1d25;
+  color-scheme: dark } }
+:root[data-theme="dark"] {
+  --bg: #0f161b; --surface: #16212a; --fg: #e3eaee; --muted: #93a4ae; --line: #2a3a45;
+  --accent: #4fb3c1; --thermal: #ec8358;
+  --ok: #7cc995; --ok-bg: #18301f; --built: #8cb8ec; --built-bg: #172a40;
+  --proto: #e3b55c; --proto-bg: #33270f; --plan: #a3b2bb; --plan-bg: #222f38; --risk: #ec8ea2; --risk-bg: #3a1d25;
+  color-scheme: dark }
+
+body { background: var(--bg); color: var(--fg); font-family: var(--font-body); font-size: 15px; line-height: 1.55; }
+.wrap { max-width: 1040px; margin: 0 auto; padding-block: 40px 64px;
+  padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px));
+  display: flex; flex-direction: column; gap: 44px; }
+h1, h2, h3 { font-family: var(--font-display); text-wrap: balance; margin: 0; letter-spacing: -0.01em; }
+h1 { font-size: clamp(28px, 4.4vw, 40px); line-height: 1.1; }
+h2 { font-size: 22px; }
+h3 { font-size: 16px; }
+p { margin: 0; max-width: 68ch; }
+.eyebrow { font-family: var(--font-mono); font-size: 12px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--accent); }
+.lede { color: var(--muted); font-size: 16px; }
+header { display: flex; flex-direction: column; gap: 12px; }
+.meta { font-family: var(--font-mono); font-size: 12px; color: var(--muted); }
+section { display: flex; flex-direction: column; gap: 16px; }
+.figure { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; overflow-x: auto; }
+.figure svg { display: block; min-width: 860px; width: 100%; height: auto; }
+.caption { font-size: 13px; color: var(--muted); }
+
+/* legend + chips */
+.legend { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; font-size: 13px; color: var(--muted); }
+.chip { display: inline-flex; align-items: center; gap: 6px; font-family: var(--font-mono); font-size: 11px; font-weight: 500;
+  letter-spacing: 0.03em; padding: 2px 8px; border-radius: 999px; white-space: nowrap; }
+.chip::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+.c-ok { color: var(--ok); background: var(--ok-bg); }
+.c-built { color: var(--built); background: var(--built-bg); }
+.c-proto { color: var(--proto); background: var(--proto-bg); }
+.c-plan { color: var(--plan); background: var(--plan-bg); }
+.c-risk { color: var(--risk); background: var(--risk-bg); }
+
+/* feature groups */
+.groups { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 470px), 1fr)); gap: 20px; }
+.group { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 18px 18px 8px;
+  display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.group h3 { display: flex; align-items: center; gap: 10px; padding-bottom: 8px; border-bottom: 1px solid var(--line); }
+.group h3 .tag { font-family: var(--font-mono); font-size: 11px; color: var(--muted); font-weight: 400; }
+ul.features { list-style: none; margin: 0; padding: 0; }
+ul.features li { display: grid; grid-template-columns: 1fr auto; gap: 2px 12px; padding: 10px 0; border-bottom: 1px dashed var(--line); }
+ul.features li:last-child { border-bottom: 0; }
+.fname { font-weight: 600; }
+.fdesc { grid-column: 1 / -1; color: var(--muted); font-size: 13.5px; }
+.fdesc code, p code { font-family: var(--font-mono); font-size: 12.5px; color: var(--fg); }
+
+/* numbers */
+.numbers { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 12px; }
+.num { border-left: 3px solid var(--accent); padding: 4px 0 4px 12px; display: flex; flex-direction: column; gap: 2px; }
+.num b { font-family: var(--font-display); font-size: 22px; font-variant-numeric: tabular-nums; }
+.num span { font-size: 13px; color: var(--muted); }
+
+.note { font-size: 13.5px; color: var(--muted); border-top: 1px solid var(--line); padding-top: 14px; }
+svg text { font-family: var(--font-body); }
+svg .mono { font-family: var(--font-mono); }
+@media (max-width: 560px) { ul.features li { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+
+<div class="wrap">
+<header>
+  <div class="eyebrow">isaac_ros_nvblox · feature/multiModalLidar</div>
+  <h1>Multi-modal nvblox: what the framework does and where it is going</h1>
+  <p class="lede">A fork of NVIDIA nvblox for LiDAR robots with fisheye and thermal cameras: it maps geometry, color and temperature, turns the map into viewable meshes and textured exports, and is growing a semantic layer for objects. Status as of 3 December 2026, measured on the Athena <code>tunnel_loop</code> recording.</p>
+  <div class="meta">Repositories: isaac_ros_nvblox (+ nvblox_core submodule) · godot_vr_bridge (viewer)</div>
+</header>
+
+<section aria-labelledby="sys">
+  <h2 id="sys">System at a glance</h2>
+  <div class="figure" role="img" aria-label="Data flow from sensors through nvblox_node to mesh products and viewers, with the planned semantic layer below">
+    <svg viewBox="0 0 1000 470" xmlns="http://www.w3.org/2000/svg">
+      <defs>
+        <marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M0,0 L10,5 L0,10 z" fill="var(--muted)"/></marker>
+      </defs>
+      <!-- column labels -->
+      <text x="20" y="28" class="mono" font-size="11" fill="var(--muted)">SENSORS</text>
+      <text x="250" y="28" class="mono" font-size="11" fill="var(--muted)">MAPPING (nvblox_node, GPU)</text>
+      <text x="560" y="28" class="mono" font-size="11" fill="var(--muted)">PRODUCTS</text>
+      <text x="830" y="28" class="mono" font-size="11" fill="var(--muted)">CONSUMERS</text>
+
+      <!-- sensors -->
+      <g font-size="13" fill="var(--fg)">
+        <rect x="20" y="44" width="180" height="46" rx="6" fill="var(--surface)" stroke="var(--accent)"/>
+        <text x="32" y="64" font-weight="600">2 × LiDAR (Livox)</text>
+        <text x="32" y="81" font-size="11.5" fill="var(--muted)">geometry, rgb / temperature fields</text>
+        <rect x="20" y="102" width="180" height="46" rx="6" fill="var(--surface)" stroke="var(--accent)"/>
+        <text x="32" y="122" font-weight="600">Fisheye RGB (front/back)</text>
+        <text x="32" y="139" font-size="11.5" fill="var(--muted)">double sphere, masks, relay</text>
+        <rect x="20" y="160" width="180" height="46" rx="6" fill="var(--surface)" stroke="var(--thermal)"/>
+        <text x="32" y="180" font-weight="600">Thermal camera</text>
+        <text x="32" y="197" font-size="11.5" fill="var(--muted)">radiometric, °C</text>
+        <rect x="20" y="218" width="180" height="40" rx="6" fill="var(--surface)" stroke="var(--line)"/>
+        <text x="32" y="243" font-weight="600">tf / poses</text>
+      </g>
+
+      <!-- mapping block -->
+      <rect x="240" y="44" width="280" height="214" rx="8" fill="var(--surface)" stroke="var(--fg)" stroke-width="1.2"/>
+      <g font-size="12.5" fill="var(--fg)">
+        <rect x="254" y="58" width="252" height="34" rx="5" fill="var(--bg)" stroke="var(--line)"/>
+        <text x="266" y="80"><tspan font-weight="600">TSDF 5 cm</tspan> + color + thermal layers</text>
+        <rect x="254" y="100" width="252" height="34" rx="5" fill="var(--bg)" stroke="var(--line)"/>
+        <text x="266" y="122"><tspan font-weight="600">Coarse layer 15 cm</tspan> (gap / range fill)</text>
+        <rect x="254" y="142" width="252" height="34" rx="5" fill="var(--bg)" stroke="var(--line)"/>
+        <text x="266" y="164"><tspan font-weight="600">Live mesh</tspan> (color, thermal)</text>
+        <rect x="254" y="184" width="252" height="34" rx="5" fill="var(--bg)" stroke="var(--line)"/>
+        <text x="266" y="206"><tspan font-weight="600">Keyframes</tspan> (nvblox or exporter, RAM/disk)</text>
+        <text x="266" y="243" font-size="11.5" fill="var(--muted)">GPU budget ≤ 7 GB · 5 cm map ≈ 3.2 GB</text>
+      </g>
+
+      <!-- products -->
+      <g font-size="13" fill="var(--fg)">
+        <rect x="560" y="44" width="230" height="46" rx="6" fill="var(--surface)" stroke="var(--ok)"/>
+        <text x="572" y="64" font-weight="600">Live mesh topics</text>
+        <text x="572" y="81" font-size="11.5" fill="var(--muted)">~/mesh, ~/thermal_mesh, coarse fill</text>
+        <rect x="560" y="102" width="230" height="46" rx="6" fill="var(--surface)" stroke="var(--ok)"/>
+        <text x="572" y="122" font-weight="600">Post-colored mesh</text>
+        <text x="572" y="139" font-size="11.5" fill="var(--muted)">best views, exposure-corrected</text>
+        <rect x="560" y="160" width="230" height="46" rx="6" fill="var(--surface)" stroke="var(--built)"/>
+        <text x="572" y="180" font-weight="600">Textured chunk export</text>
+        <text x="572" y="197" font-size="11.5" fill="var(--muted)">10 % mesh, UV atlas, 8 m chunks</text>
+        <rect x="560" y="218" width="230" height="40" rx="6" fill="var(--surface)" stroke="var(--ok)"/>
+        <text x="572" y="243" font-weight="600">Files: PLY (binary), GLB, OBJ</text>
+      </g>
+
+      <!-- consumers -->
+      <g font-size="13" fill="var(--fg)">
+        <rect x="830" y="44" width="150" height="46" rx="6" fill="var(--surface)" stroke="var(--line)"/>
+        <text x="842" y="72" font-weight="600">RViz / Foxglove</text>
+        <rect x="830" y="102" width="150" height="104" rx="6" fill="var(--surface)" stroke="var(--line)"/>
+        <text x="842" y="124" font-weight="600">godot_vr_bridge</text>
+        <text x="842" y="142" font-size="11.5" fill="var(--muted)">rosbridge → Godot</text>
+        <text x="842" y="158" font-size="11.5" fill="var(--muted)">desktop + Quest 3</text>
+        <text x="842" y="174" font-size="11.5" fill="var(--muted)">textured layer,</text>
+        <text x="842" y="190" font-size="11.5" fill="var(--muted)">export on left Y</text>
+        <rect x="830" y="218" width="150" height="40" rx="6" fill="var(--surface)" stroke="var(--line)"/>
+        <text x="842" y="243" font-weight="600">Blender, MeshLab</text>
+      </g>
+
+      <!-- arrows -->
+      <g stroke="var(--muted)" stroke-width="1.4" fill="none" marker-end="url(#ar)">
+        <path d="M200,67 H238"/><path d="M200,125 H238"/><path d="M200,183 H238"/><path d="M200,238 H238"/>
+        <path d="M520,67 H558"/><path d="M520,125 H558"/><path d="M520,183 H558"/><path d="M520,238 H558"/>
+        <path d="M790,67 H828"/><path d="M790,183 H828"/><path d="M790,238 H828"/>
+      </g>
+
+      <!-- semantic layer (planned / prototype) -->
+      <rect x="240" y="300" width="740" height="150" rx="8" fill="none" stroke="var(--proto)" stroke-dasharray="6 5"/>
+      <text x="256" y="324" class="mono" font-size="11" fill="var(--proto)">SEMANTICS · PROTOTYPE + PLANNED</text>
+      <g font-size="12.5" fill="var(--fg)">
+        <rect x="256" y="338" width="160" height="96" rx="6" fill="var(--surface)" stroke="var(--line)"/>
+        <text x="268" y="360" font-weight="600">Base segments</text>
+        <text x="268" y="378" font-size="11.5" fill="var(--muted)">planes (walls, ground)</text>
+        <text x="268" y="394" font-size="11.5" fill="var(--muted)">+ SAM objects via</text>
+        <text x="268" y="410" font-size="11.5" fill="var(--muted)">box projection</text>
+        <rect x="440" y="338" width="160" height="96" rx="6" fill="var(--surface)" stroke="var(--line)"/>
+        <text x="452" y="360" font-weight="600">Per-segment fusion</text>
+        <text x="452" y="378" font-size="11.5" fill="var(--muted)">RADIO features, color,</text>
+        <text x="452" y="394" font-size="11.5" fill="var(--muted)">thermal, geometry</text>
+        <rect x="624" y="338" width="160" height="96" rx="6" fill="var(--surface)" stroke="var(--line)"/>
+        <text x="636" y="360" font-weight="600">Segment graph</text>
+        <text x="636" y="378" font-size="11.5" fill="var(--muted)">merging into a hierarchy</text>
+        <text x="636" y="394" font-size="11.5" fill="var(--muted)">window → façade →</text>
+        <text x="636" y="410" font-size="11.5" fill="var(--muted)">building</text>
+        <rect x="808" y="338" width="160" height="96" rx="6" fill="var(--surface)" stroke="var(--line)"/>
+        <text x="820" y="360" font-weight="600">Meta objects</text>
+        <text x="820" y="378" font-size="11.5" fill="var(--muted)">labels (SAM 3, CLIP),</text>
+        <text x="820" y="394" font-size="11.5" fill="var(--muted)">state, observations,</text>
+        <text x="820" y="410" font-size="11.5" fill="var(--muted)">ROS query / edit</text>
+      </g>
+      <g stroke="var(--muted)" stroke-width="1.4" fill="none" marker-end="url(#ar)">
+        <path d="M416,386 H438"/><path d="M600,386 H622"/><path d="M784,386 H806"/>
+        <path d="M380,258 V336" stroke-dasharray="4 4"/>
+      </g>
+      <text x="20" y="330" font-size="12" fill="var(--muted)">keyframes + mesh</text>
+      <text x="20" y="346" font-size="12" fill="var(--muted)">feed the semantic</text>
+      <text x="20" y="362" font-size="12" fill="var(--muted)">pipeline</text>
+    </svg>
+  </div>
+  <p class="caption">Solid boxes run today. The dashed area is the semantic direction: an offline prototype exists, the online version is planned.</p>
+</section>
+
+<section aria-labelledby="feat">
+  <h2 id="feat">Features by area</h2>
+  <div class="legend">
+    <span class="chip c-ok">committed</span><span>in the repository</span>
+    <span class="chip c-built">built, uncommitted</span><span>works, not committed yet</span>
+    <span class="chip c-proto">prototype</span><span>offline scripts, not in the repo</span>
+    <span class="chip c-plan">planned</span>
+    <span class="chip c-risk">investigation</span><span>high risk</span>
+  </div>
+
+  <div class="groups">
+    <div class="group">
+      <h3>Sensors &amp; models <span class="tag">MultiModalLidar.MD · DoubleSphereCamera.MD · Calibration.MD</span></h3>
+      <ul class="features">
+        <li><span class="fname">LiDAR attributes + thermal layer</span><span class="chip c-ok">committed</span>
+          <span class="fdesc">Per-point color and temperature from <code>PointCloud2</code> fields, a thermal voxel layer in °C with its own mesh, saved with the map.</span></li>
+        <li><span class="fname">Double sphere fisheye cameras</span><span class="chip c-ok">committed</span>
+          <span class="fdesc">Fisheye color/thermal integration with image-circle and robot masks; relay and self-mask tools for Athena.</span></li>
+        <li><span class="fname">Calibration reference</span><span class="chip c-ok">committed</span>
+          <span class="fdesc">Every geometric, temporal, photometric and radiometric model of the pipeline and its measured accuracy.</span></li>
+        <li><span class="fname">Feature-based fisheye calibration</span><span class="chip c-plan">planned</span>
+          <span class="fdesc">The Athena fisheye calibration is only roughly fitted; visible at the front/back seam and as shifted colors.</span></li>
+        <li><span class="fname">Photometric correction node</span><span class="chip c-plan">planned</span>
+          <span class="fdesc">Apply a fixed exposure/vignetting calibration to live images so every consumer gets corrected colors.</span></li>
+      </ul>
+    </div>
+
+    <div class="group">
+      <h3>Mapping <span class="tag">PostMeshColoring.MD (plan)</span></h3>
+      <ul class="features">
+        <li><span class="fname">Coarse layer (15 cm)</span><span class="chip c-ok">committed</span>
+          <span class="fdesc">Second TSDF next to the 5 cm map: adds far walls and upper floors, filtered against the fine surface; optional, +1 ms per scan.</span></li>
+        <li><span class="fname">Uncolorable fill handling</span><span class="chip c-ok">committed</span>
+          <span class="fdesc">Keep, mark (e.g. magenta) or drop coarse surfaces no camera sees.</span></li>
+        <li><span class="fname">Dynamic object carving</span><span class="chip c-plan">planned</span>
+          <span class="fdesc">Remove people and vehicles that moved, in geometry and in the colors.</span></li>
+        <li><span class="fname">Fine regions, hole filling, coarse thermal</span><span class="chip c-plan">planned</span>
+          <span class="fdesc">A small 2 cm layer in selected boxes; TSDF extrapolation or Poisson for holes; thermal for the coarse fill.</span></li>
+        <li><span class="fname">Full dynamic resolution</span><span class="chip c-risk">investigation</span>
+          <span class="fdesc">Per-region voxel size in one structure; changes the core data structure, so only if the layered approach falls short.</span></li>
+      </ul>
+    </div>
+
+    <div class="group">
+      <h3>Coloring <span class="tag">PostMeshColoring.MD</span></h3>
+      <ul class="features">
+        <li><span class="fname">Post coloring from keyframes</span><span class="chip c-ok">committed</span>
+          <span class="fdesc">Recolors the finished mesh from the best camera views with occlusion tests; <code>~/colorize_mesh</code> and offline <code>post_color_mesh</code>.</span></li>
+        <li><span class="fname">Photometric calibration + consensus</span><span class="chip c-ok">committed</span>
+          <span class="fdesc">Per-keyframe exposure and vignetting estimated from the data; a consensus pass rejects outlier views.</span></li>
+        <li><span class="fname">Binary PLY export</span><span class="chip c-ok">committed</span>
+          <span class="fdesc">2.2× smaller mesh files, about 10× faster to load; default in the node and the offline tool.</span></li>
+      </ul>
+    </div>
+
+    <div class="group">
+      <h3>Textured mesh export <span class="tag">nvblox_examples/nvblox_textured_mesh</span></h3>
+      <ul class="features">
+        <li><span class="fname">Simplification with smoothing</span><span class="chip c-built">built, uncommitted</span>
+          <span class="fdesc">Cleanup, two-step smoothing against LiDAR noise, 10 % of the triangles within ~1 cm of the original.</span></li>
+        <li><span class="fname">UV texture from keyframes</span><span class="chip c-built">built, uncommitted</span>
+          <span class="fdesc">One JPEG atlas per chunk, baked on the GPU from all views (front only, consensus); sharper than the 5 cm vertex colors.</span></li>
+        <li><span class="fname">Chunked ROS export</span><span class="chip c-built">built, uncommitted</span>
+          <span class="fdesc"><code>TexturedMeshChunk</code> per 8 m chunk with crack-free borders and content-hash versions; on request or at an interval.</span></li>
+        <li><span class="fname">Live keyframes without files</span><span class="chip c-built">built, uncommitted</span>
+          <span class="fdesc">The exporter records camera images itself (RAM, RAM + disk, or disk) and can save them for later re-texturing.</span></li>
+        <li><span class="fname">Incremental export, C++ port, KTX2</span><span class="chip c-plan">planned</span>
+          <span class="fdesc">Re-process only changed chunks; GPU-compressed textures if the Quest needs them; exposure correction and seam blending in the bake.</span></li>
+      </ul>
+    </div>
+
+    <div class="group">
+      <h3>Viewers <span class="tag">godot_vr_bridge</span></h3>
+      <ul class="features">
+        <li><span class="fname">Textured layer in the VR viewer</span><span class="chip c-ok">committed</span>
+          <span class="fdesc">Chunks as layer blocks over rosbridge, decoded with mipmaps on a worker thread; tested on the desktop.</span></li>
+        <li><span class="fname">Export from the headset</span><span class="chip c-ok">committed</span>
+          <span class="fdesc">Left Y starts an export; the layer shows the exporter's progress or error.</span></li>
+        <li><span class="fname">Quest 3 performance</span><span class="chip c-plan">open</span>
+          <span class="fdesc">Measure JPEG decoding and mipmaps on the headset; KTX2 only if needed.</span></li>
+      </ul>
+    </div>
+
+    <div class="group">
+      <h3>Semantics <span class="tag">MetaObjects.MD</span></h3>
+      <ul class="features">
+        <li><span class="fname">SAM pre-segmentation</span><span class="chip c-proto">prototype</span>
+          <span class="fdesc">SAM2 masks projected onto the mesh, plane segments for walls and ground, box-prompted SAM for compact objects.</span></li>
+        <li><span class="fname">RADIO features per segment</span><span class="chip c-plan">planned</span>
+          <span class="fdesc">Feature vectors per segment to merge pieces and to label; low-resolution modalities gain from sharp segments.</span></li>
+        <li><span class="fname">SAM 3 concepts</span><span class="chip c-plan">planned</span>
+          <span class="fdesc">Text-prompted instances with class names; needs Hugging Face access to the gated weights.</span></li>
+        <li><span class="fname">Online meta objects</span><span class="chip c-plan">planned</span>
+          <span class="fdesc">Instance layer in nvblox, object store with state and observation history, ROS query and edit services.</span></li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section aria-labelledby="nums">
+  <h2 id="nums">Measured on tunnel_loop</h2>
+  <div class="numbers">
+    <div class="num"><b>3.2 GB</b><span>GPU for the 5 cm map; coarse layer peak 4.1 GB while saving</span></div>
+    <div class="num"><b>+1 ms</b><span>per LiDAR scan for the 15 cm coarse layer</span></div>
+    <div class="num"><b>0.3–0.8 cm</b><span>mean error of the mesh simplified to 10 % of its triangles</span></div>
+    <div class="num"><b>3.5 min</b><span>full textured export: 71 chunks, 234 k triangles, 4.3 MB of textures, GPU &lt; 1 GB</span></div>
+    <div class="num"><b>148 → 14 MB</b><span>vertex-colored PLY vs. textured 10 % mesh as GLB, sharper</span></div>
+    <div class="num"><b>290 / 290</b><span>live keyframes received with reliable QoS (best effort: 136)</span></div>
+  </div>
+</section>
+
+<section aria-labelledby="road">
+  <h2 id="road">Roadmap</h2>
+  <div class="figure" role="img" aria-label="Roadmap in three lanes: now, next and later">
+    <svg viewBox="0 0 1000 300" xmlns="http://www.w3.org/2000/svg">
+      <g class="mono" font-size="11" fill="var(--muted)">
+        <text x="20" y="28">NOW · finish and commit</text>
+        <text x="350" y="28">NEXT</text>
+        <text x="680" y="28">LATER</text>
+      </g>
+      <g stroke="var(--line)"><path d="M335,16 V290"/><path d="M665,16 V290"/></g>
+      <g font-size="13" fill="var(--fg)">
+        <!-- now -->
+        <rect x="20" y="44" width="300" height="44" rx="6" fill="var(--built-bg)"/>
+        <text x="32" y="71">Commit exporter, messages, docs</text>
+        <rect x="20" y="98" width="300" height="44" rx="6" fill="var(--built-bg)"/>
+        <text x="32" y="125">Live run: bag → nvblox → export → VR</text>
+        <rect x="20" y="152" width="300" height="44" rx="6" fill="var(--plan-bg)"/>
+        <text x="32" y="179">Quest measurement (viewer side)</text>
+        <rect x="20" y="206" width="300" height="44" rx="6" fill="var(--plan-bg)"/>
+        <text x="32" y="233">Move prototype scripts into the repo</text>
+        <!-- next -->
+        <rect x="350" y="44" width="300" height="44" rx="6" fill="var(--plan-bg)"/>
+        <text x="362" y="71">Exposure correction + seams in the bake</text>
+        <rect x="350" y="98" width="300" height="44" rx="6" fill="var(--proto-bg)"/>
+        <text x="362" y="125">RADIO per segment, segment graph</text>
+        <rect x="350" y="152" width="300" height="44" rx="6" fill="var(--plan-bg)"/>
+        <text x="362" y="179">Incremental chunk export</text>
+        <rect x="350" y="206" width="300" height="44" rx="6" fill="var(--plan-bg)"/>
+        <text x="362" y="233">Dynamic object carving</text>
+        <!-- later -->
+        <rect x="680" y="44" width="300" height="44" rx="6" fill="var(--plan-bg)"/>
+        <text x="692" y="71">Online meta objects (instance layer)</text>
+        <rect x="680" y="98" width="300" height="44" rx="6" fill="var(--plan-bg)"/>
+        <text x="692" y="125">SAM 3 labels, label channel in texture</text>
+        <rect x="680" y="152" width="300" height="44" rx="6" fill="var(--plan-bg)"/>
+        <text x="692" y="179">Fine regions, hole filling, C++ export</text>
+        <rect x="680" y="206" width="300" height="44" rx="6" fill="var(--risk-bg)"/>
+        <text x="692" y="233">Full dynamic resolution (investigation)</text>
+      </g>
+      <text x="20" y="282" font-size="12" fill="var(--muted)">Fill color matches the status legend above.</text>
+    </svg>
+  </div>
+</section>
+
+<p class="note">Sources: the design documents in the isaac_ros_nvblox repository root (MultiModalLidar.MD, DoubleSphereCamera.MD, Calibration.MD, PostMeshColoring.MD, MetaObjects.MD), the package README of nvblox_textured_mesh and godot_vr_bridge's TASK_TEXTURED_MESH_LAYER.md. The SAM and texture prototypes are scripts outside the repositories and still need to be moved in.</p>
+</div>
+</body>
+</html>

@@ -204,6 +204,50 @@ Plan, in priority order:
      triangle count and geometric error (Hausdorff distance to the full mesh) per run;
    - configurable (target error / triangle budget, texture resolution), off by default,
      documented. The ROS mesh topics stay unchanged; this is an export / offline step.
+   - semantics (`MetaObjects.MD` §3.9): simplify within segments and keep segment borders as
+     feature edges; the texture atlas gets a label / segment channel at image resolution.
+   - **Prototype (2026-12-03, `tunnel_loop`, scripts in the session scratchpad, results in
+     `~/bags/tunnel_loop/results/mesh_post/` and `texture_10pct/`):**
+     - cleanup (pymeshlab: weld block borders at 1 mm, remove duplicate / degenerate faces,
+       non-manifold repair, fragments < 0.25 m, holes ≤ 20 edges): 1.98 M → 1.91 M triangles;
+     - simplification (quadric edge collapse, `fast_simplification`; pymeshlab's quadric
+       decimation stalled at ~16 % reduction on this marching-cubes mesh): Hausdorff distance
+       simplified → clean / clean → simplified (mean, RMS):
+
+       | kept | triangles | mean / RMS (s→c) | mean / RMS (c→s) |
+       |---|---|---|---|
+       | 50 % | 955 k | 0.04 / 0.07 cm | 0.2 / 0.8 cm |
+       | 20 % | 382 k | 0.17 / 0.26 cm | 0.5 / 1.1 cm |
+       | 10 % | 191 k | 0.33 / 0.49 cm | 0.8 / 2.2 cm |
+       | 5 % | 96 k | 0.58 / 0.82 cm | 1.3 / 3.0 cm |
+       | 2 % | 38 k | 1.0 / 1.4 cm | 2.3 / 5.8 cm |
+
+       The max. c→s error (≤ 2 m from 10 % down) comes from small components that collapse
+       entirely: protect components / borders;
+     - UV atlas (xatlas, 1 cm texels): 22,820 charts, 5564², 82 % utilization, 6 min;
+     - texture bake (GPU, PyTorch): every texel projected into all 290 keyframes, occlusion
+       against a depth buffer of the simplified mesh, weight (cos · border / distance)^8, views
+       only from the front (face normals oriented by the nvblox vertex normals: else single-sided
+       LiDAR walls get colored from behind), saturated samples skipped, consensus pass (σ = 30)
+       against moving robot parts (flippers) in the images; 65 % of the texels get a view, the
+       rest takes the vertex color of the 5 cm mesh; 60 s, 1.3 GB GPU;
+     - result: 10 % mesh + 1 cm texture is sharper than the 5 cm vertex-colored mesh (window
+       frames, paving, lettering), 13.7 MB as `.glb` (JPEG 90) instead of 148 MB (ASCII PLY).
+     - v2 (smoother): two-step smoothing before a normal-preserving quadric simplification
+       (MeshLab), faces oriented by the TSDF normals, smooth vertex normals in the exports: median
+       dihedral angle walls/ground 14 → 7°, objects 24 → 10° (cost: 1.4 cm mean deviation, within
+       the LiDAR noise of 3.8 cm RMS). Plane snapping and smoothing after simplification were
+       tried and rejected (steps / broken mesh).
+     - **ROS export (2026-12-03):** package `nvblox_examples/nvblox_textured_mesh`: node
+       `textured_mesh_exporter` (`~/export`, `~/resync`, `~/chunks` = `nvblox_msgs/TexturedMeshChunk`,
+       `~/index`, `~/status`) runs the pipeline as a separate process on nvblox's `~/save_ply`
+       mesh and recorded keyframes; chunks of 8 m (godot_vr_bridge's block size) with locked
+       borders, a JPEG atlas each, content-hash versions. tunnel_loop: 3.5 min, < 1 GB GPU,
+       71 chunks, 234 k triangles, 4.3 MB of textures (2 cm). Viewer side:
+       `~/hector/src/godot_vr_bridge/TASK_TEXTURED_MESH_LAYER.md`.
+     - open: exposure / vignetting correction in the bake (from the photometric calibration),
+       seam blending between charts, protecting small components, interval mode (only chunks
+       whose nvblox blocks changed), KTX2 textures if the headset needs them.
 4. **Fine regions (later).** A small separate fine layer (e.g. 2 cm) allocated only inside
    selected boxes (configuration, operator selection or a sign detector); memory ~ box volume
    (a 4×4×3 m box at 2 cm ≈ 100 MB). Same mesh-selection and seam handling as the coarse

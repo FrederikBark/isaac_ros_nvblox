@@ -424,6 +424,53 @@ New messages and services:
 
 ---
 
+## 3.9 Offline prototype on `tunnel_loop` and revised direction (2026-12-02)
+
+Prototype (scripts still in the session scratchpad, results in
+`~/bags/tunnel_loop/results/sam_coarse15/`): SAM2.1-small on the 290 recorded fisheye keyframes,
+projected onto the vertices of the 5 cm post-colored mesh (fisheye z-buffer of the mesh for
+occlusion, robot mask, view angle ≤ 85°, range ≤ 25 m), associated frame by frame (IoU) with
+2-candidate voting as planned for `InstanceVoxel`.
+
+| Variant | Objects | Labelled | Finding |
+|---|---|---|---|
+| automatic masks | 185 | 47 % | real objects found (van, trees, windows, benches); mask edges smear labels 30–50 cm onto neighbouring surfaces; large surfaces split at turns |
+| + no votes within 3 px of a mask edge, occlusion tolerance 5 cm + 1 % of range | 210 | 36 % | smear removed (e.g. tree onto wall); new baseline |
+| + "no instance" votes (weight 0.2 / 0.5) | 158 / 104 | 29 / 19 % | SAM coverage is inconsistent across views: deletes real objects; dropped |
+| + snapping to geometric superpoints (Felzenszwalb on normals) | 191–208 | 34–44 % | fewer ragged edges, but flat LiDAR façades have no geometric edges at windows: blocky |
+| box projection (3D object → visible vertices → box + points → prompted SAM2, mask accepted if it matches the projected footprint) | 175–185 | 32–36 % | clean, stable masks for compact objects (windows, planters, trees), 2–4 min per round; patches of large surfaces drift (ambiguous prompt) |
+
+Conclusions:
+
+- **Pre-segment, then fuse modalities per segment.** Low-resolution modalities (RADIO 16 px
+  patches, thermal, LiDAR intensity) gain most from sharp segment boundaries; per-segment storage
+  makes 128-d features affordable (per-voxel `FeatureLayer` is far above the 7 GB budget on this
+  map).
+- **Over-segment, merge later, keep it revisable.** Base segments: planes / superpoints from the
+  mesh for large surfaces ("stuff": walls, ground) + box-prompted SAM for compact objects
+  ("things"). A segment graph with multi-modal affinities (SAM co-membership, RADIO feature
+  distance, color, thermal, geometric continuity) is merged into a hierarchy (window → façade →
+  building). Labeling (SAM 3 text concepts, RADIO CLIP/SigLIP adaptor, manual) works on the level
+  the task needs.
+- **RADIO in nvblox** (`nvblox_torch`, `docs/pages/torch_examples_deep_features.rst`): RADIO
+  features → random projection to 128-d → `FeatureLayer` (weighted average per voxel) →
+  `FeatureMesh` → PCA colors. Fusion and visualization only, no segmentation or query, not in
+  `nvblox_ros`, > 10 GB GPU in the example. Use it per segment / per vertex offline.
+- **SAM 3** (text concepts, exemplar boxes) replaces SAM2 in the box-projection loop once the
+  gated weights are available (Hugging Face login + license).
+- **Mesh resolution reduction + UV texturing** (`PostMeshColoring.MD`, plan item 3) belong to this
+  pipeline: segments and labels must survive simplification (simplify within segments, keep
+  segment borders as feature edges), and a texture atlas can carry labels / segment masks at
+  image resolution where the 5 cm vertices are too coarse (flat façades, windows).
+
+Next steps:
+
+1. Plane segmentation of the mesh (walls, ground) as "stuff" segments.
+2. Box-projection SAM restricted to compact objects off the planes ("things").
+3. RADIO features per segment (offline, per vertex from the keyframes); segment graph and merging.
+4. Mesh simplification within segments + UV texture atlas with label channel.
+5. Then the online path (sections 3.1–3.8) with what the prototype settled.
+
 ## 4. Implementation order
 
 1. **`InstanceLayer` + integrator, no association** (3.1). Feed ground-truth instance images with
