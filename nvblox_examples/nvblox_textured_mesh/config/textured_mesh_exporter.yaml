@@ -1,0 +1,42 @@
+textured_mesh_exporter:
+  ros__parameters:
+    nvblox_node: /nvblox_node        # save_ply, keyframes.directory, global_frame come from here
+    # Keyframes (camera images for the texture): live = recorded here from the camera topics (no
+    # nvblox keyframe recording needed), nvblox = nvblox's keyframe directory
+    keyframe_source: live
+    keyframe_storage: memory         # memory | memory+disk | disk (frees RAM)
+    keyframe_directory: ""           # for memory+disk / disk (nvblox keyframe format, JPEG)
+    keyframe_memory_budget_mb: 2000.0  # memory: redundant keyframes are dropped beyond this
+    keyframe_min_translation_m: 0.2  # new keyframe per camera after 0.2 m ...
+    keyframe_min_rotation_deg: 10.0  # ... or 10 deg
+    keyframe_jpeg_quality: 90        # raw image inputs (compressed inputs are kept as they are)
+    mask_directory: ""               # static validity masks <frame_id>.png (nvblox's
+                                     # static_image_mask_directory: image circle, robot parts)
+    tf_wait: 1.0                     # s; images wait this long for their transform
+    input_qos: SENSOR_DATA           # SENSOR_DATA | RELIABLE | SYSTEM_DEFAULT (camera subscriptions)
+    cameras: [""]                    # names; per name: image_topic, info_topic, compressed, frame_id
+    # example (Athena, fisheye relay output as nvblox gets it):
+    # cameras: [front]
+    # front:
+    #   image_topic: /fisheye_front/image        # sensor_msgs/Image (compressed: false)
+    #   info_topic: /fisheye_front/camera_info   # CameraInfo, distortion_model double_sphere
+    #   compressed: false
+    #   frame_id: ""                             # empty: from the camera info
+    keyframes_dir: ""                # keyframe_source nvblox: empty = nvblox's keyframes.directory
+    frame_id: ""                     # empty: nvblox's global_frame (export_dir: the export's index.json)
+    export_dir: ""                   # publish this existing export at start (test source)
+    mesh_file: ""                    # use this PLY instead of calling save_ply
+    work_dir: ~/.ros/nvblox_textured_mesh
+    python: ~/ISAAC_ROS_WS/venvs/sam/bin/python   # environment with pymeshlab, xatlas, torch, ...
+    chunk_size: 8.0                  # m; godot_vr_bridge's block_size on Athena
+    keep: 0.1                        # fraction of the triangles kept
+    texel_size: 0.02                 # m per texel (0.01 for desktop viewers)
+    smoothing_steps: 3               # two-step smoothing before simplification (0 = off)
+    min_component: 0.25              # m; smaller fragments are dropped
+    jpeg_quality: 85
+    gpu_gb: 3.0                      # GPU memory cap of the texture bake
+    workers: 6                       # CPU processes for the depth buffers
+    write_glb: false                 # also write mesh.glb of the whole map
+    export_interval: 0.0             # s; > 0: export periodically (only changed chunks are sent)
+    export_on_new_keyframes: true    # interval mode: only if nvblox recorded new keyframes
+    chunks_qos_depth: 64

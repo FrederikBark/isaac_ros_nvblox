@@ -1,0 +1,24 @@
+# Athena (hector): fisheye cameras through fisheye_camera_relay as in panorama_tour_generator's
+# athena_nvblox.launch.py (color:=camera, cameras:="front back"), nvblox global_frame map.
+# Load after textured_mesh_exporter.yaml (config:=...athena.yaml overrides only these values).
+textured_mesh_exporter:
+  ros__parameters:
+    nvblox_node: /nvblox_node
+    keyframe_source: live
+    keyframe_storage: memory          # memory+disk + keyframe_directory to keep them after the mission
+    keyframe_memory_budget_mb: 2000.0
+    mask_directory: ~/.ros/nvblox_masks   # athena_nvblox.launch.py mask_dir (relay writes <frame>.png)
+    input_qos: RELIABLE               # the relay publishes reliable; best effort loses large raw images
+    cameras: [front, back]
+    front:
+      image_topic: /front_fisheye/image
+      info_topic: /front_fisheye/camera_info
+      compressed: false
+      frame_id: ""
+    back:
+      image_topic: /back_fisheye/image
+      info_topic: /back_fisheye/camera_info
+      compressed: false
+      frame_id: ""
+    export_interval: 300.0            # one export per 5 min while new keyframes arrive (0 = on request)
+    export_on_new_keyframes: true
