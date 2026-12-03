@@ -15,11 +15,13 @@ textured_mesh_exporter:
     front:
       image_topic: /front_fisheye/image
       info_topic: /front_fisheye/camera_info
+      mask_topic: /front_fisheye_self_filter/self_mask   # robot self mask per image (> 0 = valid), as nvblox
       compressed: false
       frame_id: ""
     back:
       image_topic: /back_fisheye/image
       info_topic: /back_fisheye/camera_info
+      mask_topic: /back_fisheye_self_filter/self_mask   # robot self mask per image (> 0 = valid), as nvblox
       compressed: false
       frame_id: ""
     export_interval: 300.0            # one export per 5 min while new keyframes arrive (0 = on request)

@@ -13,7 +13,9 @@ Images are kept as JPEG (compressed inputs unchanged, raw inputs encoded). Stora
   memory+disk  in RAM, and every keyframe is also written to directory (nvblox keyframe format)
   disk         written to directory, only the metadata stays in RAM (frees RAM; no budget)
 save(directory) writes the keyframes in RAM in nvblox's keyframe format (keyframes.csv, color/<id>.jpg,
-masks/<frame>.png), readable by post_color_mesh and the pipeline.
+masks/<frame>.png or masks/kf_<id>.png), readable by post_color_mesh and the pipeline.
+A keyframe can carry its own validity mask (PNG, > 0 = valid, e.g. the robot self mask of that image
+combined with the static mask); otherwise its camera's static mask from mask_directory applies.
 """
 
 import os
@@ -34,7 +36,7 @@ def quat_to_rot(x, y, z, w):
 
 class Keyframe:
     __slots__ = ("id", "stamp_ns", "frame_id", "width", "height", "fu", "fv", "cu", "cv", "R", "t",
-                 "model", "xi", "alpha", "jpeg", "file")
+                 "model", "xi", "alpha", "jpeg", "file", "mask")
 
     def row(self, mask_file):
         r = self.R
@@ -92,9 +94,10 @@ class KeyframeRecorder:
         angle = np.arccos(np.clip((np.trace(R0.T @ R) - 1) / 2, -1, 1))
         return dt >= self.min_t or angle >= self.min_r
 
-    def add(self, stamp_ns, frame_id, info, R, t, jpeg=None, rgb=None):
+    def add(self, stamp_ns, frame_id, info, R, t, jpeg=None, rgb=None, mask_png=None):
         """info: dict width, height, fu, fv, cu, cv, model, xi, alpha. Either jpeg bytes or an RGB
-        array. Returns the keyframe id or None if not taken."""
+        array; mask_png: this image's own validity mask (PNG). Returns the keyframe id or None if
+        not taken."""
         with self.lock:
             if not self.wants(frame_id, R, t):
                 return None
@@ -108,7 +111,7 @@ class KeyframeRecorder:
             k.id, k.stamp_ns, k.frame_id = self.next_id, stamp_ns, frame_id
             for f in ("width", "height", "fu", "fv", "cu", "cv", "model", "xi", "alpha"):
                 setattr(k, f, info[f])
-            k.R, k.t, k.jpeg, k.file = R, t, jpeg, None
+            k.R, k.t, k.jpeg, k.file, k.mask = R, t, jpeg, None, mask_png
             self.next_id += 1
             self.last[frame_id] = (R, t)
             self.load_mask(frame_id)
@@ -116,14 +119,14 @@ class KeyframeRecorder:
                 k.file = f"color/{k.id}.jpg"
                 with open(os.path.join(self.directory, k.file), "wb") as fh:
                     fh.write(jpeg)
-                self.write_mask(self.directory, frame_id)
+                m, data = self.keyframe_mask(k)
+                self.write_file(self.directory, m, data)
                 with open(os.path.join(self.directory, "keyframes.csv"), "a") as fh:
-                    m = self.mask_file(frame_id) if self.masks.get(frame_id) else ""
                     fh.write(k.row(m) + "\n")
                 if self.storage == "disk":
                     k.jpeg = None
             self.keyframes.append(k)
-            self.bytes += len(k.jpeg) if k.jpeg is not None else 0
+            self.bytes += (len(k.jpeg) if k.jpeg is not None else 0) + (len(k.mask) if k.mask else 0)
             if self.storage != "disk" and self.bytes > self.budget:
                 self.evict()
             return k.id
@@ -163,7 +166,7 @@ class KeyframeRecorder:
                     break
                 i = mem[j]
                 drop.add(i)
-                self.bytes -= len(self.keyframes[i].jpeg)
+                self.bytes -= len(self.keyframes[i].jpeg) + len(self.keyframes[i].mask or b"")
                 self.dropped += 1
             self.keyframes = [k for i, k in enumerate(self.keyframes) if i not in drop]
 
@@ -184,6 +187,24 @@ class KeyframeRecorder:
             elif self.log:
                 self.log.info(f"no static mask for {frame_id} ({path})")
         self.masks[frame_id] = data
+
+    def keyframe_mask(self, k):
+        """(mask_file, PNG bytes) of a keyframe: its own mask, else its camera's static mask, else
+        ("", None)."""
+        if k.mask:
+            return f"masks/kf_{k.id}.png", k.mask
+        data = self.masks.get(k.frame_id)
+        return (self.mask_file(k.frame_id), data) if data else ("", None)
+
+    @staticmethod
+    def write_file(directory, name, data):
+        if not name or data is None:
+            return
+        path = os.path.join(directory, name)
+        if not os.path.exists(path):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as fh:
+                fh.write(data)
 
     def write_mask(self, directory, frame_id):
         data = self.masks.get(frame_id)
@@ -215,8 +236,8 @@ class KeyframeRecorder:
             name = f"color/{k.id}.jpg"
             with open(os.path.join(directory, name), "wb") as fh:
                 fh.write(data)
-            self.write_mask(directory, k.frame_id)
-            m = self.mask_file(k.frame_id) if self.masks.get(k.frame_id) else ""
+            m, mdata = self.keyframe_mask(k)
+            self.write_file(directory, m, mdata)
             file_saved, k.file = k.file, name
             rows.append(k.row(m))
             k.file = file_saved
@@ -241,15 +262,16 @@ class KeyframeRecorder:
         import json
         with self.lock:
             kfs = list(self.keyframes)
-        rows, blobs = [], []
+        rows, blobs, masks = [], [], {}
         for k in kfs:
             data = self.image_bytes(k)
             if data is None:
                 continue
-            m = self.mask_file(k.frame_id) if self.masks.get(k.frame_id) else ""
+            m, mdata = self.keyframe_mask(k)
+            if m:
+                masks[m] = mdata
             rows.append(k.row(m).split(","))
             blobs.append(data)
-        masks = {self.mask_file(f): d for f, d in self.masks.items() if d}
         head = dict(header=CSV_HEADER.split(","), rows=rows, sizes=[len(b) for b in blobs],
                     masks={k: len(v) for k, v in masks.items()})
         out.write((json.dumps(head) + "\n").encode())

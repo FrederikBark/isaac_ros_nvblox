@@ -75,6 +75,16 @@ GPU cap, ...).
   the only source for re-texturing later. RAM is fine for short runs with enough memory. tunnel_loop: 290 keyframes (0.9 GB) in 4 min with
   the defaults 0.2 m / 10 deg.
 
+## Live keyframes and masks
+
+`keyframe_source: live` records keyframes from the camera topics (`cameras`, per camera
+`image_topic`, `info_topic`, `compressed`, `frame_id`, `mask_topic`). Images wait up to `tf_wait` s
+(as JPEG, at most `max_pending_images`) for their pose. With `mask_topic` (mono8, > 0 = valid, e.g.
+a robot self filter as nvblox uses it) each image is paired with its mask by stamp (within 5 ms),
+waiting like for the tf; the mask is combined with the static mask from `mask_directory` and stored
+with the keyframe (`masks/kf_<id>.png`). Images whose mask does not arrive within `tf_wait` are
+dropped (`images_no_mask` in `~/status`), so robot parts do not end up in the texture.
+
 ## Measurements (`tunnel_loop`, 5 cm mesh, 290 fisheye keyframes, 2026-12-03)
 
 | Step | Time |

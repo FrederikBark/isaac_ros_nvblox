@@ -137,6 +137,7 @@ class TexturedMeshExporter(Node):
                               'RELIABLE': QoSProfile(depth=5, reliability=ReliabilityPolicy.RELIABLE),
                               'SYSTEM_DEFAULT': QoSProfile(depth=5)}[qos_name]
             self.counts = collections.Counter()
+            self.mask_lock = threading.Lock()
             self.cameras = {}
             for name in p('cameras', ['']).value:
                 if not name:
@@ -146,6 +147,10 @@ class TexturedMeshExporter(Node):
                     info_topic=p(f'{name}.info_topic', '').value,
                     compressed=p(f'{name}.compressed', False).value,
                     frame_id=p(f'{name}.frame_id', '').value, info=None,
+                    # per-image validity mask (e.g. the robot self filter, > 0 = valid), paired
+                    # with the image by stamp; images wait for it like for their tf
+                    mask_topic=p(f'{name}.mask_topic', '').value,
+                    masks=collections.OrderedDict(), static=None,
                     pending=collections.deque(maxlen=self.max_pending))
 
         chunk_qos = QoSProfile(depth=depth, history=HistoryPolicy.KEEP_LAST,
@@ -165,6 +170,9 @@ class TexturedMeshExporter(Node):
                 kind = CompressedImage if cam['compressed'] else Image
                 self.create_subscription(kind, cam['image_topic'],
                                          lambda m, c=cam: self.on_image(c, m), self.input_qos)
+                if cam['mask_topic']:
+                    self.create_subscription(Image, cam['mask_topic'],
+                                             lambda m, c=cam: self.on_mask(c, m), self.input_qos)
             self.create_timer(0.1, self.process_images, callback_group=cb)
             self.create_service(FilePath, '~/save_keyframes', self.on_save_keyframes, callback_group=cb)
             self.create_timer(5.0, lambda: self.set_status(
@@ -237,6 +245,48 @@ class TexturedMeshExporter(Node):
         cam['pending'].append((Time.from_msg(msg.header.stamp), cam['frame_id'] or msg.header.frame_id,
                                dict(cam['info']), jpeg))
 
+    def on_mask(self, cam, msg):
+        """Keep a per-image mask (as PNG) until its image is processed."""
+        import cv2
+        if msg.encoding not in ('mono8', '8UC1'):
+            self.counts['mask_unsupported_encoding'] += 1
+            return
+        a = np.frombuffer(bytes(msg.data), np.uint8).reshape(msg.height, msg.step)[:, :msg.width]
+        ok, enc = cv2.imencode('.png', a)
+        if not ok:
+            return
+        with self.mask_lock:
+            cam['masks'][Time.from_msg(msg.header.stamp).nanoseconds] = enc.tobytes()
+            while len(cam['masks']) > 2 * self.max_pending:
+                cam['masks'].popitem(last=False)
+
+    def find_mask(self, cam, stamp_ns, tolerance_ns=5_000_000):
+        """PNG of the per-image mask with the stamp closest to stamp_ns (within 5 ms), or None."""
+        with self.mask_lock:
+            masks = cam['masks']
+            if stamp_ns in masks:
+                return masks[stamp_ns]
+            best = min(masks, key=lambda s: abs(s - stamp_ns), default=None)
+            return masks[best] if best is not None and abs(best - stamp_ns) <= tolerance_ns else None
+
+    def combined_mask(self, cam, child, mask_png):
+        """Per-image mask AND the camera's static mask (mask_directory), as PNG."""
+        import cv2
+        m = cv2.imdecode(np.frombuffer(mask_png, np.uint8), cv2.IMREAD_GRAYSCALE)
+        if cam['static'] is None:
+            self.recorder.load_mask(child)
+            data = self.recorder.masks.get(child)
+            cam['static'] = (cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_GRAYSCALE)
+                             if data else False)
+        valid = m > 0
+        if cam['static'] is not False:
+            st = cam['static']
+            if st.shape != m.shape:
+                st = cv2.resize(st, (m.shape[1], m.shape[0]), interpolation=cv2.INTER_NEAREST)
+            valid &= st > 0
+        ok, enc = cv2.imencode('.png', valid.astype(np.uint8) * 255)
+        return enc.tobytes() if ok else None
+
     def global_frame(self):
         if not self.frame_id:
             if time.monotonic() - getattr(self, '_frame_try', -1e9) < 5.0:
@@ -263,6 +313,15 @@ class TexturedMeshExporter(Node):
                     cam['pending'].popleft()        # too old
                     self.counts['no_tf'] += 1
                     continue
+                mask_png = None
+                if cam['mask_topic']:
+                    mask_png = self.find_mask(cam, stamp.nanoseconds)
+                    if mask_png is None:
+                        if (now - stamp).nanoseconds * 1e-9 < self.tf_wait:
+                            break                   # the self filter lags: wait like for the tf
+                        cam['pending'].popleft()    # no mask: dropped (would texture the robot)
+                        self.counts['no_mask'] += 1
+                        continue
                 cam['pending'].popleft()
                 tr = self.tf_buffer.lookup_transform(frame, child, stamp).transform
                 R = quat_to_rot(tr.rotation.x, tr.rotation.y, tr.rotation.z, tr.rotation.w)
@@ -271,7 +330,9 @@ class TexturedMeshExporter(Node):
                     self.counts['not_selected'] += 1
                     continue
                 self.counts['recorded'] += 1
-                self.recorder.add(stamp.nanoseconds, child, info, R, t, jpeg=jpeg)
+                if mask_png is not None:
+                    mask_png = self.combined_mask(cam, child, mask_png)
+                self.recorder.add(stamp.nanoseconds, child, info, R, t, jpeg=jpeg, mask_png=mask_png)
 
     def on_save_keyframes(self, request, response):
         try:

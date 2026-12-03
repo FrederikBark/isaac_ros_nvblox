@@ -23,6 +23,9 @@ textured_mesh_exporter:
     #   info_topic: /fisheye_front/camera_info   # CameraInfo, distortion_model double_sphere
     #   compressed: false
     #   frame_id: ""                             # empty: from the camera info
+    #   mask_topic: ""                           # per-image validity mask (mono8, > 0 = valid),
+    #                                            # e.g. a robot self filter; images without one
+    #                                            # within tf_wait are dropped (images_no_mask)
     keyframes_dir: ""                # keyframe_source nvblox: empty = nvblox's keyframes.directory
     frame_id: ""                     # empty: nvblox's global_frame (export_dir: the export's index.json)
     export_dir: ""                   # publish this existing export at start (test source)

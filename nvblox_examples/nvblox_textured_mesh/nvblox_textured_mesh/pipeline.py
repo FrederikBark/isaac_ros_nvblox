@@ -509,7 +509,9 @@ def main(argv=None):
 
     source = KeyframeSource(a.keyframes)
     keyframes = source.rows
-    progress("keyframes", count=len(keyframes), source="stdin" if a.keyframes == "-" else a.keyframes)
+    progress("keyframes", count=len(keyframes), source="stdin" if a.keyframes == "-" else a.keyframes,
+             with_mask=sum(1 for r in keyframes if r.get("mask_file")),
+             own_masks=sum(1 for r in keyframes if (r.get("mask_file") or "").startswith("masks/kf_")))
     if not keyframes:
         raise SystemExit("no color keyframes")
     v0, c0, n0, f0 = read_ply(a.mesh)
