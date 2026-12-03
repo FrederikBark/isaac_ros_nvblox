@@ -9,6 +9,8 @@ textured_mesh_exporter:
     keyframe_memory_budget_mb: 2000.0
     mask_directory: ~/.ros/nvblox_masks   # athena_nvblox.launch.py mask_dir (relay writes <frame>.png)
     input_qos: RELIABLE               # the relay publishes reliable; best effort loses large raw images
+    tf_wait: 15.0                     # Athena's localization (map/odom tf) lags ~11.5 s in tunnel_loop
+    max_pending_images: 150           # per camera: 15 s at 5 Hz, waiting as JPEG (~0.4 MB each)
     cameras: [front, back]
     front:
       image_topic: /front_fisheye/image

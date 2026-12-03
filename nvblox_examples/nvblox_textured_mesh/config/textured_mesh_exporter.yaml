@@ -12,7 +12,8 @@ textured_mesh_exporter:
     keyframe_jpeg_quality: 90        # raw image inputs (compressed inputs are kept as they are)
     mask_directory: ""               # static validity masks <frame_id>.png (nvblox's
                                      # static_image_mask_directory: image circle, robot parts)
-    tf_wait: 1.0                     # s; images wait this long for their transform
+    tf_wait: 1.0                     # s; images wait this long for their transform (as JPEG)
+    max_pending_images: 150          # per camera; oldest waiting image dropped beyond this
     input_qos: SENSOR_DATA           # SENSOR_DATA | RELIABLE | SYSTEM_DEFAULT (camera subscriptions)
     cameras: [""]                    # names; per name: image_topic, info_topic, compressed, frame_id
     # example (Athena, fisheye relay output as nvblox gets it):

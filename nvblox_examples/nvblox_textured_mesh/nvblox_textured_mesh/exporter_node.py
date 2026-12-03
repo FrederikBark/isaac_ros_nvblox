@@ -124,7 +124,12 @@ class TexturedMeshExporter(Node):
                 min_rotation_deg=p('keyframe_min_rotation_deg', 10.0).value,
                 jpeg_quality=p('keyframe_jpeg_quality', 90).value,
                 mask_directory=p('mask_directory', '').value, logger=self.get_logger())
+            # Images wait up to tf_wait s for their transform (localization can lag the sensor
+            # stamps by many seconds). They wait as JPEG (raw images are encoded on arrival), at
+            # most max_pending_images per camera.
             self.tf_wait = p('tf_wait', 1.0).value
+            self.max_pending = int(p('max_pending_images', 150).value)
+            self.jpeg_quality = int(self.get_parameter('keyframe_jpeg_quality').value)
             # SENSOR_DATA (best effort, connects to any publisher; large raw images can get lost
             # when a fragment is lost), RELIABLE (needs a reliable publisher), SYSTEM_DEFAULT
             qos_name = p('input_qos', 'SENSOR_DATA').value.upper()
@@ -141,7 +146,7 @@ class TexturedMeshExporter(Node):
                     info_topic=p(f'{name}.info_topic', '').value,
                     compressed=p(f'{name}.compressed', False).value,
                     frame_id=p(f'{name}.frame_id', '').value, info=None,
-                    pending=collections.deque(maxlen=10))
+                    pending=collections.deque(maxlen=self.max_pending))
 
         chunk_qos = QoSProfile(depth=depth, history=HistoryPolicy.KEEP_LAST,
                                durability=DurabilityPolicy.TRANSIENT_LOCAL,
@@ -209,10 +214,28 @@ class TexturedMeshExporter(Node):
             cam['frame_id'] = msg.header.frame_id
 
     def on_image(self, cam, msg):
+        """Queue an image (as JPEG) until its transform is available."""
+        import cv2
         self.counts['received'] += 1
+        if cam['info'] is None:
+            self.counts['no_info'] += 1
+            return
+        if isinstance(msg, CompressedImage):
+            jpeg = bytes(msg.data)
+        else:
+            rgb = image_to_rgb(msg)
+            if rgb is None:
+                self.counts['unsupported_encoding'] += 1
+                return
+            ok, enc = cv2.imencode('.jpg', cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR),
+                                   [cv2.IMWRITE_JPEG_QUALITY, self.jpeg_quality])
+            if not ok:
+                return
+            jpeg = enc.tobytes()
         if len(cam['pending']) == cam['pending'].maxlen:
-            self.counts['queue_full'] += 1
-        cam['pending'].append(msg)
+            self.counts['queue_full'] += 1   # the oldest waiting image is dropped
+        cam['pending'].append((Time.from_msg(msg.header.stamp), cam['frame_id'] or msg.header.frame_id,
+                               dict(cam['info']), jpeg))
 
     def global_frame(self):
         if not self.frame_id:
@@ -231,10 +254,8 @@ class TexturedMeshExporter(Node):
         now = self.get_clock().now()
         for cam in self.cameras.values():
             while cam['pending']:
-                msg = cam['pending'][0]
-                child = cam['frame_id'] or msg.header.frame_id
-                stamp = Time.from_msg(msg.header.stamp)
-                if cam['info'] is None or not frame or not child:
+                stamp, child, info, jpeg = cam['pending'][0]
+                if not frame or not child:
                     break
                 if not self.tf_buffer.can_transform(frame, child, stamp):
                     if (now - stamp).nanoseconds * 1e-9 < self.tf_wait:
@@ -250,13 +271,7 @@ class TexturedMeshExporter(Node):
                     self.counts['not_selected'] += 1
                     continue
                 self.counts['recorded'] += 1
-                stamp_ns = stamp.nanoseconds
-                if isinstance(msg, CompressedImage):
-                    self.recorder.add(stamp_ns, child, cam['info'], R, t, jpeg=bytes(msg.data))
-                else:
-                    rgb = image_to_rgb(msg)
-                    if rgb is not None:
-                        self.recorder.add(stamp_ns, child, cam['info'], R, t, rgb=rgb)
+                self.recorder.add(stamp.nanoseconds, child, info, R, t, jpeg=jpeg)
 
     def on_save_keyframes(self, request, response):
         try:
@@ -273,6 +288,10 @@ class TexturedMeshExporter(Node):
         with self.lock:
             if self.running:
                 response.success, response.message = False, 'an export is already running'
+                return response
+            if self.recorder is not None and self.recorder.stats()['keyframes'] == 0:
+                response.success = False
+                response.message = 'no keyframes recorded yet (see ~/status keyframes)'
                 return response
             self.running = True
         threading.Thread(target=self.export, daemon=True).start()
