@@ -471,6 +471,41 @@ Next steps:
 4. Mesh simplification within segments + UV texture atlas with label channel.
 5. Then the online path (sections 3.1–3.8) with what the prototype settled.
 
+### 3.10 Texel labels and real time (2026-12-04)
+
+`nvblox_examples/nvblox_textured_mesh/prototypes/sam/label_bake.py`: the SAM masks voted onto the
+2 cm texels of the textured export instead of the 5 cm vertices. The association and the
+two-candidate voting are the same as before, but on the GPU, one keyframe at a time as an online
+node would run them. Visibility comes from the texture bake (splatted texel depth, view angle,
+robot mask, 3 px mask-edge erosion).
+
+- **Quality:** object borders follow the image (straight window frames instead of 5 cm steps);
+  some thin speckle fringes remain at object edges. 155 objects, 49 % of the texels labelled
+  (vertex labels: 210 objects, 36 % labelled).
+- **Cost of the label side:** 36 ms per keyframe (load the label image 17, visibility 14,
+  association and voting 5), 0.6 GB GPU memory for 4.3 M texels. This fits real time.
+- **Cost of SAM2.1-small** (RTX 3070 Laptop, half resolution), against ~1.2 keyframes/s recorded
+  on tunnel_loop:
+
+| Variant | s per keyframe | Objects | Labelled | Finding |
+|---|---|---|---|---|
+| automatic, 32×32 points, all keyframes | 2.5 | 155 | 49 % | reference; too slow |
+| automatic, 16×16 points, all keyframes | 0.8 | 115 | 44 % | loses medium-sized objects (a window, a door), splits the façade base |
+| automatic, 32×32 points, every 2nd keyframe | 1.25 | 134 | 37 % | loses the door |
+| automatic, 16×16 points, every 2nd keyframe | 0.4 | 98 | 34 % | loses the door |
+| image encoding + 40 box prompts | 0.08 + 0.16 | | | cheap; the old box prototype (1.4 s) was slow because of its CPU projection |
+
+  Automatic masks with fewer points or fewer keyframes miss objects, because SAM's automatic
+  coverage varies between views.
+
+**Proposed online design:** per keyframe, encode the image once (80 ms). Prompt SAM with the
+projected boxes of the known objects that are visible, taken from the texel projection the label
+side already computes (~4 ms per box). Use the automatic grid only to discover new objects: on
+every n-th keyframe, or with points only in image regions no known object covers. Estimate:
+~0.3 s per keyframe and ~2 GB of GPU memory next to nvblox's ~3.3 GB. The texture export's bake
+(~3 GB) must not run at the same time, or must pause SAM. Still to test: discovery on uncovered
+regions only, and GPU contention with nvblox.
+
 ## 4. Implementation order
 
 1. **`InstanceLayer` + integrator, no association** (3.1). Feed ground-truth instance images with
