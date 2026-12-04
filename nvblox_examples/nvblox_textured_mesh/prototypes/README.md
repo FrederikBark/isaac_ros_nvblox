@@ -1,0 +1,31 @@
+# Prototypes (offline, not part of the ROS package)
+
+Research scripts behind the textured export and the semantic (SAM) prototype, kept for
+reproducing the measurements in `PostMeshColoring.MD` and `MetaObjects.MD` (repository root).
+Not installed, not maintained like the package. Most expect the `sam` venv
+(`~/ISAAC_ROS_WS/venvs/sam`, torch, pymeshlab, xatlas, SAM2 with weights in `venvs/sam/weights/`)
+and the tunnel_loop results (`~/bags/tunnel_loop/results`: `kf_coarse15/` keyframes,
+`coarse15_mesh/post_fine.ply`, `sam_coarse15/` SAM outputs); paths are arguments or `~`-relative.
+
+## `sam/`: SAM masks -> mesh objects (MetaObjects.MD §3.9)
+
+| Script | |
+|---|---|
+| `sam_try.py`, `sam_keyframes.py`, `run_sam_all.sh` | SAM2.1-small automatic masks per keyframe -> 16-bit label images (~2.5 s per keyframe) |
+| `label_mesh.py` | visibility per keyframe (fisheye z-buffer), mask votes -> persistent object IDs per vertex (IoU association, 2-candidate voting) |
+| `superpoints.py`, `planes.py`, `things.py` | geometric superpoints, planar "stuff" segments, thing proposals / base segments |
+| `box_prompt.py`, `box_aggregate.py`, `run_box_all.sh` | box projection: 3D objects -> box + point prompts per keyframe -> SAM2 -> votes (~1.4 s per keyframe) |
+| `compare_variants.py`, `render_progress.py` | boundary metrics, close-ups, accumulation renderings |
+| `raster_meshes.py` | software z-buffer renderer used by the scripts above |
+| `mesh_post.py`, `mesh_denoise.py`, `mesh_smooth_cmp.py`, `mesh_simplify_cmp.py` | cleanup / denoising / simplification comparisons (PostMeshColoring.MD) |
+| `texture_bake.py`, `bake_fn.py`, `export_glb.py`, `render_textured.py`, `render_shaded.py`, `render_gray.py`, `render_chunks.py` | first texture bake prototype (`bake_fn.py` is a fragment of it), exports, renderings |
+
+## `export/`: textured export pipeline tests
+
+| Script | |
+|---|---|
+| `run_pipeline.sh` | run `pipeline.py` with a GPU watchdog (kills above 6600 MiB), output into `$OUT` |
+| `eval_incremental.py`, `seams_incremental.py` | incremental export: chunk categories, seams between kept and rebuilt chunks, texture vs full export |
+| `seam_check.py` | border edges / normals across chunks of one export |
+| `gpu_smooth.py`, `cmp_smooth.py` | first GPU two-step smoothing and the comparison with MeshLab |
+| `profile_bake.py` | bake timing on an existing export |
