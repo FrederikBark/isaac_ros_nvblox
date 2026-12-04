@@ -204,6 +204,7 @@ class TexturedMeshExporter(Node):
         self.current_dir = None
         self.publish_lock = threading.Lock()
         self.status = dict(state='idle')
+        self.export_keys = set()     # status keys set by the pipeline; cleared when an export starts
         self.set_status(state='idle')
         self.last_export_end = time.monotonic()
         self.shown_countdown = None
@@ -449,6 +450,11 @@ class TexturedMeshExporter(Node):
         t0 = time.monotonic()
         try:
             self.export_id += 1
+            # per-export keys of the last export (pipeline progress, counts) must not leak into this one
+            for k in self.export_keys | {'changed', 'seconds', 'done', 'of'}:
+                self.status.pop(k, None)
+            self.export_keys = set()
+            self.set_status(state='running', export_id=self.export_id, step='start')
             os.makedirs(self.work_root, exist_ok=True)
             out = os.path.join(self.work_root, f'export_{self.export_id}')
             shutil.rmtree(out, ignore_errors=True)
@@ -508,6 +514,11 @@ class TexturedMeshExporter(Node):
                 if line.startswith('{'):
                     try:
                         info = json.loads(line)
+                        # done / of are the progress counter of the current step only
+                        if 'done' not in info:
+                            self.status.pop('done', None)
+                            self.status.pop('of', None)
+                        self.export_keys |= set(info)
                         self.set_status(state='running', export_id=self.export_id, **info)
                     except json.JSONDecodeError:
                         pass

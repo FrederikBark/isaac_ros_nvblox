@@ -98,7 +98,9 @@ dropped (`images_no_mask` in `~/status`), so robot parts do not end up in the te
 | **total** | **40–45 s**, GPU peak ~3 GB |
 
 Before the speed-up: 3.5 min. Measured on a 16-core machine with other load; the timings grow
-with CPU load (the bake is GPU-bound, the chunk steps CPU-bound).
+with CPU load (the bake is GPU-bound, the chunk steps CPU-bound) and the bake with the number of
+keyframes (~0.035 s per keyframe and pass): a live run of the same bag with 759 keyframes took
+~100 s (bake 53 s).
 `--depth cpu` keeps the older rasterized depth buffers (slower, slightly fewer texels colored).
 
 The GPU smoothing is the same algorithm as MeshLab's "two step smoothing" (normal smoothing, then
@@ -139,7 +141,8 @@ Measured on tunnel_loop (72 chunks, 290 keyframes; full export 46-48 s):
 
 | Change since the last export | rebuilt / re-textured / reused | Time |
 |---|---|---|
-| nothing | 0 / 0 / 72 | 6-8 s |
+| nothing, same mesh file (byte-identical, e.g. nvblox idle) | 0 / 0 / 72 | < 1 s |
+| nothing (mesh saved again, compared vertex by vertex) | 0 / 0 / 72 | 6-8 s |
 | 1.5 m of mesh removed, same keyframes | 2 / 0 / 70 | 23-25 s |
 | 3 m removed, 1 m box added, all vertices moved 0.5 mm, 90 new keyframes | 10 / 32 / 30 | 43 s |
 

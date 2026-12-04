@@ -691,7 +691,7 @@ def bake(pos, nrm, keyframes, source, work, gpu_gb, max_angle=75.0, max_dist=30.
     sp_kf = [spans(r, R, t) for r, (R, t) in zip(keyframes, poses)]
     use = [i for i, sp in enumerate(sp_kf) if any(s_ < n_color for s_, _ in sp)]
     if len(use) < len(keyframes):
-        progress("bake_keyframes", used=len(use), of=len(keyframes))
+        progress("bake_keyframes", keyframes_used=len(use), keyframes_total=len(keyframes))
         keyframes, poses, sp_kf = ([x[i] for i in use] for x in (keyframes, poses, sp_kf))
     if not keyframes:
         return np.full((n_color, 3), -1.0, np.float32)
@@ -726,7 +726,7 @@ def bake(pos, nrm, keyframes, source, work, gpu_gb, max_angle=75.0, max_dist=30.
             stats["cached_keyframes"] = len(samples)
             samples.clear()
             if ks:
-                progress("bake", pass_="consensus", decoding=len(ks), of=len(keyframes))
+                progress("bake", pass_="consensus", done=0, of=len(keyframes), decoding=len(ks))
         for k, r, data in loaded(ks):
             if ref is None:
                 samples[k] = []          # nothing to add in the consensus pass unless filled below
@@ -815,7 +815,7 @@ def bake(pos, nrm, keyframes, source, work, gpu_gb, max_angle=75.0, max_dist=30.
                           torch.full_like(acc, float("nan")))
         del acc, wsum
         acc, wsum = accumulate(ref)
-    progress("bake_stats", texel_views=stats["texels"], of=n * len(keyframes) * (2 if consensus_sigma > 0 else 1),
+    progress("bake_stats", texel_views=stats["texels"], texel_views_max=n * len(keyframes) * (2 if consensus_sigma > 0 else 1),
              colored_texels=n_color, occluder_texels=n - n_color,
              consensus_from_cache=stats.get("cached_keyframes", 0))
     rgb = torch.where((wsum > 0)[:, None], acc / wsum.clamp(min=1e-30)[:, None], torch.full_like(acc, -1.0))
@@ -910,6 +910,32 @@ def _raster_stored(args):
                              uv=z["uvs"], W=W, H=H))
 
 
+def unchanged_input(a, params, mesh_sha, keyframes):
+    """Same mesh file (byte-identical, e.g. nvblox idle after the mission) and the same keyframes
+    as the previous export: take the previous export over as it is (no weld, no comparison)."""
+    try:
+        state = json.load(open(f"{a.previous}/cache/state.json"))
+        index = json.load(open(f"{a.previous}/index.json"))
+    except (OSError, ValueError):
+        return False
+    if (state.get("version") != CACHE_VERSION or state.get("mesh_sha") != mesh_sha
+            or any(state["params"].get(k) != params[k] for k in params)
+            or sorted(map(kf_identity, keyframes)) != sorted(map(kf_identity, state["keyframes"]))):
+        return False
+    progress("plan", export="incremental", reason="input unchanged", rebuild=0, retexture=0,
+             reuse=len(index["chunks"]), removed=0, changed_vertices=0, keyframes_changed=0)
+    os.makedirs(f"{a.out}/cache", exist_ok=True)
+    for sub in ("chunks", "cache"):
+        for name in os.listdir(f"{a.previous}/{sub}"):
+            link_or_copy(f"{a.previous}/{sub}/{name}", f"{a.out}/{sub}/{name}")
+    if os.path.exists(f"{a.previous}/mesh.glb") and a.glb:
+        link_or_copy(f"{a.previous}/mesh.glb", f"{a.out}/mesh.glb")
+    link_or_copy(f"{a.previous}/index.json", f"{a.out}/index.json")
+    progress("written", chunks=len(index["chunks"]),
+             megabytes=round(sum(c["jpeg_bytes"] for c in index["chunks"]) / 1e6, 1))
+    return True
+
+
 def link_or_copy(src, dst):
     import shutil
     try:
@@ -989,6 +1015,15 @@ def main(argv=None):
              own_masks=sum(1 for r in keyframes if (r.get("mask_file") or "").startswith("masks/kf_")))
     if not keyframes:
         raise SystemExit("no color keyframes")
+    params = {k: getattr(a, k) for k in PARAM_KEYS}
+    h = hashlib.sha1()
+    with open(a.mesh, "rb") as fh:
+        for block in iter(lambda: fh.read(1 << 24), b""):
+            h.update(block)
+    mesh_sha = h.hexdigest()
+    if a.previous and a.depth != "cpu" and unchanged_input(a, params, mesh_sha, keyframes):
+        progress("done")
+        return
     v0, c0, n0, f0 = read_ply(a.mesh)
     progress("loaded", vertices=len(v0), triangles=len(f0))
     if n0 is None:
@@ -1001,7 +1036,6 @@ def main(argv=None):
                 for k in np.unique(np.floor(vw[fw].mean(1) / a.chunk_size).astype(np.int64), axis=0)}
 
     # ---- what to (re)build
-    params = {k: getattr(a, k) for k in PARAM_KEYS}
     prev, why = load_previous(a.previous, params) if a.previous else (None, "no previous export")
     if prev and a.depth == "cpu":
         prev, why = None, "--depth cpu has no occluders of kept chunks"
@@ -1147,7 +1181,8 @@ def main(argv=None):
     with open(f"{a.out}/cache/state.json", "w") as fh:
         # chunks with input faces but no output (tiny fragments): not "new" next time
         empty = sorted(all_keys - {tuple(c["key"]) for c in index["chunks"]})
-        json.dump(dict(version=CACHE_VERSION, params=params, keyframes=keyframes, empty=empty), fh)
+        json.dump(dict(version=CACHE_VERSION, params=params, keyframes=keyframes, empty=empty,
+                       mesh_sha=mesh_sha), fh)
     with open(f"{a.out}/index.json.tmp", "w") as fh:
         json.dump(index, fh, indent=1)
     os.replace(f"{a.out}/index.json.tmp", f"{a.out}/index.json")
