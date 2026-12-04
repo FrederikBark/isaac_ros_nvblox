@@ -36,10 +36,14 @@ textured_mesh_exporter:
     keep: 0.1                        # fraction of the triangles kept
     texel_size: 0.02                 # m per texel (0.01 for desktop viewers)
     smoothing_steps: 3               # two-step smoothing before simplification (0 = off)
+    smoothing: gpu                   # gpu (torch, ~3 s for tunnel_loop) | meshlab (CPU, ~25 s)
     min_component: 0.25              # m; smaller fragments are dropped
     jpeg_quality: 85
     gpu_gb: 3.0                      # GPU memory cap of the texture bake
-    workers: 6                       # CPU processes for the depth buffers
+    workers: 6                       # CPU processes (chunks: simplification, UV atlas; cleanup in chunked mode)
+    mode: global                     # mesh cleanup of the whole mesh at once (one core) or
+                                     # chunked: per chunk in `workers` processes (same result)
+    margin: 0.5                      # m of neighbouring mesh around a chunk in chunked mode
     write_glb: false                 # also write mesh.glb of the whole map
     export_interval: 0.0             # s; > 0: export periodically (only changed chunks are sent)
     export_on_new_keyframes: true    # interval mode: only if nvblox recorded new keyframes

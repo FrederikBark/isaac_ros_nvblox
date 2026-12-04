@@ -89,23 +89,38 @@ dropped (`images_no_mask` in `~/status`), so robot parts do not end up in the te
 
 | Step | Time |
 |---|---|
-| load, cleanup, two-step smoothing (1.98 M triangles) | 40 s |
-| 71 chunks of 8 m, simplification to 10 % with locked borders | 10 s |
-| UV atlases (per chunk; whole map at once: 2–6 min) | 24 s |
-| depth buffers + texture bake with consensus pass | 135 s |
-| **total** | **3.5 min**, GPU < 1 GB |
+| load PLY (ASCII; binary is faster) | 3 s |
+| cleanup: weld, duplicates, non-manifold, small fragments, small holes (`mode: global`: whole mesh, one core / `chunked`: per chunk + 0.5 m margin, 6 processes) | 7 s / 6 s |
+| two-step smoothing on the GPU (`smoothing: gpu`; MeshLab on the CPU: 25 s) | 3 s |
+| per chunk in 6 processes: simplification to 10 % with locked borders, UV atlas, texels | 11 s |
+| texture bake on the GPU (290 keyframes, consensus pass) | 15 s |
+| **total** | **40–45 s**, GPU peak ~3 GB |
 
-Result: 234 k triangles, 2 cm texels, 4.3 MB of JPEG textures, 65 % of the texels seen by a
-camera (the rest takes the vertex color of the nvblox mesh). Seams: 16,968 of 17,088 border edges
-are matched by the neighbouring chunk (the remaining 117 are probably holes of the original mesh
-ending at a chunk corner), normals identical across chunks.
+Before the speed-up: 3.5 min. Measured on a 16-core machine with other load; the timings grow
+with CPU load (the bake is GPU-bound, the chunk steps CPU-bound).
+`--depth cpu` keeps the older rasterized depth buffers (slower, slightly fewer texels colored).
+
+The GPU smoothing is the same algorithm as MeshLab's "two step smoothing" (normal smoothing, then
+vertex fitting; vcg `VertexCoordPasoDoble`) and smooths more evenly: median angle between
+neighbouring faces 7.9 deg unsmoothed, 3.6 deg MeshLab, 1.3 deg GPU (90th percentile 40 / 55 / 16
+deg). Note: until 2026-12-04 the MeshLab smoothing in this pipeline did nothing (`close_holes` left its
+new faces selected, and the filter then only touched those).
+
+The pipeline is deterministic (a re-run changes 0 chunk versions), so unchanged chunks are never
+re-sent. Both modes give the same mesh (1,910,104 triangles after cleanup), seams are exact
+(border vertices bit-identical, normals identical).
+
+Result: 244 k triangles, 2 cm texels, 3.6 MB of JPEG textures, 71 % of the texels seen by a
+camera (the rest takes the vertex color of the nvblox mesh). Seams: 16,720 border edges
+are matched exactly by the neighbouring chunk (unmatched open edges are holes of the original mesh
+or the map boundary), normals identical across chunks.
 
 Background and the comparison of smoothing / simplification variants: `PostMeshColoring.MD`
 (plan item 3) in the repository root.
 
 ## Limits / next steps
 
-- The interval mode re-runs the whole pipeline (3–5 min for this map) and sends only changed
+- The interval mode re-runs the whole pipeline (~45 s for this map) and sends only changed
   chunks; an incremental mode would re-process only chunks whose nvblox blocks changed.
 - Texture: JPEG only (`texture_format`); KTX2 (GPU-compressed, mipmapped) once an encoder is
   installed, if the viewer needs it.

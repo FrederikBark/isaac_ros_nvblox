@@ -7,11 +7,12 @@ torch, opencv, scipy, trimesh), started by the exporter node or by hand:
 
   python -m nvblox_textured_mesh.pipeline --mesh map.ply --keyframes <dir> --out <dir>
 
-Steps (whole map, then per chunk):
+Steps (1-3 whole map, 4-6 per chunk in --workers processes, 7 on the GPU):
   1. cleanup: weld vertices at nvblox block borders (1 mm), remove duplicate / degenerate faces,
-     repair non-manifold edges, drop fragments < min_component m, close holes <= 20 edges;
-  2. two-step smoothing (normal smoothing, then vertex fitting): removes LiDAR noise; on tunnel_loop
-     the median dihedral angle on walls / ground after simplification drops from 14 to 7 deg;
+     repair non-manifold edges, drop fragments < min_component m, close holes <= 20 edges
+     (--mode global: whole mesh at once; chunked: per chunk with --margin m of overlap, in parallel);
+  2. two-step smoothing (normal smoothing, then vertex fitting) on the GPU: removes LiDAR noise;
+     on tunnel_loop the median angle between neighbouring faces drops from 7.9 to 1.3 deg;
   3. faces oriented like the TSDF normals of the input mesh (front = observed side);
   4. chunks: a triangle belongs to the chunk of its centroid, chunk = floor(p / chunk_size);
   5. simplification per chunk (quadric edge collapse) with locked chunk borders: neighbouring chunks
@@ -101,20 +102,16 @@ def face_normals(v, f):
 
 def vertex_normals(v, f, fn=None):
     fn = face_normals(v, f) if fn is None else fn
-    vn = np.zeros_like(v)
-    for k in range(3):
-        np.add.at(vn, f[:, k], fn)
+    idx = f.ravel()
+    w = np.repeat(fn, 3, axis=0)
+    vn = np.stack([np.bincount(idx, w[:, d], minlength=len(v)) for d in range(3)], 1)
     return vn / (np.linalg.norm(vn, axis=1, keepdims=True) + 1e-12)
 
 
-# --------------------------------------------------------------------------- 1-3 whole-mesh steps
-def cleanup_and_smooth(v, f, c, min_component, smoothing_steps):
+# ------------------------------------------------------------------------------- 1 cleanup
+def _meshlab_cleanup(ms, min_component):
+    """Topology cleanup of the current mesh of a pymeshlab MeshSet (no vertex moves)."""
     import pymeshlab as ml
-    rgba = np.concatenate([(c if c is not None else np.full((len(v), 3), 180, np.uint8)) / 255.0,
-                           np.ones((len(v), 1))], 1)
-    ms = ml.MeshSet()
-    ms.add_mesh(ml.Mesh(vertex_matrix=v, face_matrix=f.astype(np.int32), v_color_matrix=rgba))
-    ms.meshing_merge_close_vertices(threshold=ml.PureValue(0.001))
     ms.meshing_remove_duplicate_faces()
     ms.meshing_remove_null_faces()
     ms.meshing_remove_unreferenced_vertices()
@@ -127,82 +124,233 @@ def cleanup_and_smooth(v, f, c, min_component, smoothing_steps):
     except Exception:  # noqa: BLE001  (fails on some non-manifold configurations; optional)
         pass
     ms.meshing_remove_unreferenced_vertices()
-    if smoothing_steps > 0:
-        ms.apply_coord_two_steps_smoothing(stepsmoothnum=smoothing_steps, normalthr=60,
-                                           stepnormalnum=20, stepfitnum=20)
+    # close_holes leaves its new faces selected; filters with a "selected" option (the two-step
+    # smoothing) would then only touch those
+    ms.set_selection_none()
+
+
+def weld(v, f, tol=1e-3, tree=None):
+    """Merge vertices closer than tol (nvblox duplicates vertices at block borders), like MeshLab's
+    merge_close_vertices: connected components of all pairs within tol; drops degenerate faces."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    from scipy.spatial import cKDTree
+    pairs = (tree or cKDTree(v)).query_pairs(tol, output_type="ndarray")
+    g = coo_matrix((np.ones(len(pairs), np.int8), (pairs[:, 0], pairs[:, 1])), shape=(len(v), len(v)))
+    _, label = connected_components(g, directed=False)
+    _, first, inv = np.unique(label, return_index=True, return_inverse=True)
+    f = inv.ravel()[f]
+    f = f[(f[:, 0] != f[:, 1]) & (f[:, 1] != f[:, 2]) & (f[:, 0] != f[:, 2])]
+    return v[first], f, first
+
+
+def cleanup_global(v, f, min_component):
+    """Whole mesh at once (pymeshlab, one core)."""
+    import pymeshlab as ml
+    v, f, _ = weld(v, f)
+    ms = ml.MeshSet()
+    ms.add_mesh(ml.Mesh(vertex_matrix=v, face_matrix=f.astype(np.int32)))
+    _meshlab_cleanup(ms, min_component)
     m = ms.current_mesh()
-    return (m.vertex_matrix().copy(), m.face_matrix().astype(np.int64).copy(),
-            (m.vertex_color_matrix()[:, :3] * 255).round().astype(np.uint8))
+    return m.vertex_matrix().copy(), m.face_matrix().astype(np.int64).copy(), ms
+
+
+_G = {}     # inputs of the worker processes (inherited through fork, not pickled)
+
+
+def _cleanup_chunk(key):
+    """Cleanup of one chunk with `margin` m of its neighbourhood (the decisions near the border
+    see the same mesh as in the whole-mesh run); returns the chunk's own faces as global vertex
+    ids. A face belongs to the chunk of its input centroid, new faces (closed holes) to the chunk
+    of the input centroid of their vertices, so every face ends up in exactly one chunk."""
+    import pymeshlab as ml
+    g = _G
+    cs, m, k = g["chunk_size"], g["margin"], np.array(key)
+    cent = g["cent"]
+    sel = np.nonzero(((cent >= k * cs - m) & (cent < (k + 1) * cs + m)).all(1))[0]
+    used, loc = np.unique(g["f"][sel], return_inverse=True)
+    ms = ml.MeshSet()
+    ms.add_mesh(ml.Mesh(vertex_matrix=g["v"][used], face_matrix=loc.reshape(-1, 3).astype(np.int32),
+                        v_scalar_array=used.astype(np.float64), f_scalar_array=(sel + 1).astype(np.float64)))
+    _meshlab_cleanup(ms, g["min_component"])
+    cm = ms.current_mesh()
+    f = cm.face_matrix().astype(np.int64)
+    gid = cm.vertex_scalar_array().round().astype(np.int64)
+    fid = cm.face_scalar_array().round().astype(np.int64) - 1      # -1: new face
+    gf = gid[f]
+    own = np.zeros(len(f), bool)
+    old = fid >= 0
+    own[old] = (g["fkey"][fid[old]] == k).all(1)
+    if (~old).any():
+        own[~old] = (np.floor(g["v"][gf[~old]].mean(1) / cs).astype(np.int64) == k).all(1)
+    return gf[own]
+
+
+def cleanup_chunked(v, f, chunk_size, margin, min_component, workers, ref_tree=None):
+    """The same cleanup per chunk in parallel processes; returns the merged mesh."""
+    import multiprocessing as mp
+    v, f, _ = weld(v, f, tree=ref_tree)
+    cent = v[f].mean(1)
+    fkey = np.floor(cent / chunk_size).astype(np.int64)
+    ukeys, counts = np.unique(fkey, axis=0, return_counts=True)
+    keys = [tuple(int(x) for x in k) for k in ukeys[np.argsort(-counts)]]  # largest first
+    _G.update(v=v, f=f, cent=cent, fkey=fkey, chunk_size=chunk_size, margin=margin,
+              min_component=min_component)
+    with mp.get_context("fork").Pool(max(1, min(workers, len(keys)))) as pool:
+        parts = pool.map(_cleanup_chunk, keys, chunksize=1)
+    for k_ in ("cent", "fkey", "f"):
+        _G.pop(k_)
+    f = np.concatenate(parts)
+    f = f[np.lexsort(f.T[::-1])]              # independent of the order the workers finished in
+    used, loc = np.unique(f, return_inverse=True)
+    return v[used], loc.reshape(-1, 3)
+
+
+# --------------------------------------------------------------------------------- 2 smoothing
+def smooth_two_step_gpu(v, f, steps, normal_thr_deg=60.0, normal_iters=20, fit_iters=20, gpu_gb=3.0):
+    """Two-step smoothing (Belyaev / Ohtake, as vcg Smooth::VertexCoordPasoDoble, MeshLab's
+    "two step smoothing") on the GPU: per step, `normal_iters` x average every face normal with
+    the normals of the faces sharing a vertex, weighted (cos - cos(thr))^2 within thr; then
+    `fit_iters` x move every vertex towards the planes of its faces (barycenter, smoothed normal).
+    Deterministic (segment sums, no atomics). tunnel_loop, 1.9 M faces: 2.5 s, ~3 GB GPU."""
+    import torch
+    dev = "cuda"
+    total = torch.cuda.get_device_properties(0).total_memory
+    torch.cuda.set_per_process_memory_fraction(min(1.0, gpu_gb * 2**30 / total))
+    sigma = max(0.0, float(np.cos(np.radians(normal_thr_deg))))
+    V = torch.from_numpy(np.ascontiguousarray(v, np.float64)).to(dev)
+    F = torch.from_numpy(np.ascontiguousarray(f, np.int64)).to(dev)
+    nf, nv = len(F), len(V)
+    # vertex -> incident faces, grouped by vertex
+    cv = F.reshape(-1)
+    cf = torch.arange(nf, device=dev).repeat_interleave(3)
+    order = torch.argsort(cv, stable=True)
+    vf_v, vf_f = cv[order], cf[order]
+    deg = torch.bincount(cv, minlength=nv)
+    start = torch.cumsum(deg, 0) - deg
+    # face -> faces sharing a vertex with it (unique, itself included), grouped by face
+    c_deg = deg[cv]
+    rep_f = cf.repeat_interleave(c_deg)
+    pos_in = torch.arange(int(c_deg.sum()), device=dev) - torch.repeat_interleave(torch.cumsum(c_deg, 0) - c_deg, c_deg)
+    rep_g = vf_f[start[cv].repeat_interleave(c_deg) + pos_in]
+    key = torch.unique(rep_f * nf + rep_g)
+    del rep_f, rep_g, pos_in, c_deg, cf, order
+    pf, pg = key // nf, key % nf
+    del key
+    ff_len = torch.bincount(pf, minlength=nf)
+    vf_len = deg[deg > 0]
+    used_v = torch.nonzero(deg > 0).squeeze(1)
+    for _ in range(steps):
+        N = torch.cross(V[F[:, 1]] - V[F[:, 0]], V[F[:, 2]] - V[F[:, 0]], dim=1).float()
+        N = N / N.norm(dim=1, keepdim=True).clamp(min=1e-30)
+        for _ in range(normal_iters):
+            Ng = N[pg]
+            cosang = (N[pf] * Ng).sum(1).clamp(1e-4, 1.0)
+            w = torch.where(cosang >= sigma, (cosang - sigma) ** 2, 0.0)
+            S = torch.segment_reduce(Ng * w[:, None], "sum", lengths=ff_len, axis=0)
+            N = S / S.norm(dim=1, keepdim=True).clamp(min=1e-30)
+            del Ng, cosang, w, S
+        Nd = N.double()
+        for _ in range(fit_iters):
+            bc = V[F].mean(1)
+            Nf = Nd[vf_f]
+            d = (Nf * (bc[vf_f] - V[vf_v])).sum(1, keepdim=True)
+            S = torch.segment_reduce(Nf * d, "sum", lengths=vf_len, axis=0)
+            V = V.index_copy(0, used_v, V[used_v] + S / vf_len[:, None].double())
+    out = V.cpu().numpy()
+    del V, F, pf, pg, vf_v, vf_f
+    torch.cuda.empty_cache()
+    return out
 
 
 def orient_faces(v, f, ref_tree, ref_normals):
     """Flip faces whose normal points against the reference (TSDF) normal at their centroid."""
     fn = face_normals(v, f)
-    _, k = ref_tree.query(v[f].mean(1))
+    _, k = ref_tree.query(v[f].mean(1), workers=-1)
     flip = (fn * ref_normals[k]).sum(1) < 0
     f = f.copy()
     f[flip] = f[flip][:, [0, 2, 1]]
     return f, flip.mean()
 
 
-# ----------------------------------------------------------------------------------- 4-5 chunks
-def split_and_simplify(v, f, chunk_size, keep, ref_tree, ref_normals, min_faces=200):
-    import fast_simplification as fs
-    from scipy.spatial import cKDTree
+# ------------------------------------------------------------------- 3-6 chunks (in parallel)
+def split_chunks(v, f, chunk_size):
+    """Chunk jobs: a triangle belongs to the chunk of its centroid. Vertices on chunk borders are
+    marked and carry the whole-mesh normal, so both sides of a border shade alike."""
     vn_global = vertex_normals(v, f)
     keys = np.floor(v[f].mean(1) / chunk_size).astype(np.int64)
     ukeys, inv = np.unique(keys, axis=0, return_inverse=True)
     inv = inv.ravel()
-    # vertices used by faces of more than one chunk (the chunk borders)
-    pairs = np.unique(np.stack([f.ravel(), np.repeat(inv, 3)], 1), axis=0)
-    shared = np.bincount(pairs[:, 0], minlength=len(v)) > 1
-    tree = cKDTree(v)
-    chunks = []
-    for ci, key in enumerate(ukeys):
-        fi = f[inv == ci]
-        used, local = np.unique(fi, return_inverse=True)
-        fl = local.reshape(-1, 3)
-        vl = v[used]
-        if len(fl) >= min_faces and keep < 1.0:
-            v2, f2 = fs.simplify(vl.astype(np.float64), fl.astype(np.int32), target_reduction=1.0 - keep,
-                                 agg=7, preserve_border=True)
-            v2, f2 = np.asarray(v2, np.float64), np.asarray(f2, np.int64)
-        else:
-            v2, f2 = vl, fl
-        if len(f2) == 0:
-            continue
-        # drop unreferenced vertices, orient, normals; border vertices (unchanged positions) take
-        # the whole-mesh normal so both chunks of a border agree
-        used2, local2 = np.unique(f2, return_inverse=True)
-        v2, f2 = v2[used2], local2.reshape(-1, 3)
-        f2, _ = orient_faces(v2, f2, ref_tree, ref_normals)
-        vn = vertex_normals(v2, f2)
-        # border vertices (positions unchanged by the locked simplification, shared with another
-        # chunk) take the whole-mesh normal, so both chunks of a border agree
-        d, nn = tree.query(v2)
-        b = (d < 1e-9) & shared[nn]
-        vn[b] = vn_global[nn[b]]
-        chunks.append(dict(key=tuple(int(k) for k in key), v=v2, f=f2, n=vn.astype(np.float32)))
-    return chunks
+    pairs = np.unique(f.ravel() * len(ukeys) + np.repeat(inv, 3))       # (vertex, chunk)
+    shared = np.bincount(pairs // len(ukeys), minlength=len(v)) > 1
+    order = np.argsort(inv, kind="stable")
+    bounds = np.searchsorted(inv[order], np.arange(len(ukeys) + 1))
+    _G.update(v=v, f=f, shared=shared, vn=vn_global.astype(np.float32))   # read by the workers
+    return [dict(key=tuple(int(k) for k in key), faces=order[bounds[ci]:bounds[ci + 1]])
+            for ci, key in enumerate(ukeys)]
+
+
+def _chunk_one(job):
+    """Simplification with locked borders (border vertices keep their exact positions, so
+    neighbouring chunks stay crack-free), normals, UV atlas, texels."""
+    import fast_simplification as fs
+    from scipy.spatial import cKDTree
+    t0 = time.time()
+    used, local = np.unique(_G["f"][job["faces"]], return_inverse=True)
+    v, f, shared, n_border = _G["v"][used], local.reshape(-1, 3), _G["shared"][used], _G["vn"][used]
+    keep, texel_size, min_faces = _G["keep"], _G["texel_size"], _G["min_faces"]
+    if len(f) >= min_faces and keep < 1.0:
+        v2, f2 = fs.simplify(v.astype(np.float64), f.astype(np.int32), target_reduction=1.0 - keep,
+                             agg=7, preserve_border=True)
+        v2, f2 = np.asarray(v2, np.float64), np.asarray(f2, np.int64)
+    else:
+        v2, f2 = v, f
+    if len(f2) == 0:
+        return None
+    used2, local2 = np.unique(f2, return_inverse=True)
+    v2, f2 = v2[used2], local2.reshape(-1, 3)
+    f2, _ = orient_faces(v2, f2, _G["ref_tree"], _G["ref_normals"])
+    vn = vertex_normals(v2, f2)
+    d, nn = cKDTree(v).query(v2)
+    b = (d < 1e-9) & shared[nn]
+    vn[b] = n_border[nn[b]]
+    ch = dict(key=job["key"], v=v2, f=f2, n=vn.astype(np.float32))
+    t1 = time.time()
+    vmap, idx, uvs, W, H = _unwrap_one((v2, f2, texel_size))
+    t2 = time.time()
+    ch.update(v=v2[vmap], n=ch["n"][vmap], f=idx, uv=uvs, W=W, H=H)  # uv: xatlas (x / W, y / H)
+    ch["texels"] = rasterize_uv(ch)
+    ch["cpu"] = (t1 - t0, t2 - t1, time.time() - t2)   # simplify, UV atlas, texels (s)
+    return ch
+
+
+def process_chunks(jobs, keep, texel_size, ref_tree, ref_normals, workers, min_faces=200):
+    import multiprocessing as mp
+    _G.update(keep=keep, texel_size=texel_size, min_faces=min_faces, ref_tree=ref_tree,
+              ref_normals=ref_normals)
+    jobs = sorted(jobs, key=lambda j: -len(j["faces"]))  # largest first, so the pool stays busy
+    if workers > 1 and len(jobs) > 1:
+        with mp.get_context("fork").Pool(min(workers, len(jobs))) as pool:
+            chunks = pool.map(_chunk_one, jobs, chunksize=1)
+    else:
+        chunks = [_chunk_one(j) for j in jobs]
+    return sorted((c for c in chunks if c is not None), key=lambda c: c["key"])
 
 
 # ------------------------------------------------------------------------------------- 6 UV atlas
-def unwrap(chunks, texel_size):
+def _unwrap_one(args):
     import xatlas
-    for ch in chunks:
-        atlas = xatlas.Atlas()
-        atlas.add_mesh(ch["v"].astype(np.float32), ch["f"].astype(np.uint32))
-        po = xatlas.PackOptions()
-        po.texels_per_unit = 1.0 / texel_size
-        po.padding = 2
-        po.bilinear = True
-        po.blockAlign = True
-        atlas.generate(xatlas.ChartOptions(), po)
-        vmap, idx, uvs = atlas[0]
-        ch["v"], ch["n"], ch["f"] = ch["v"][vmap], ch["n"][vmap], idx.astype(np.int64)
-        ch["uv"] = uvs.astype(np.float32)          # xatlas: (x / width, y / height), y = image row
-        ch["W"], ch["H"] = int(atlas.width), int(atlas.height)
-    return chunks
+    v, f, texel_size = args
+    atlas = xatlas.Atlas()
+    atlas.add_mesh(v.astype(np.float32), f.astype(np.uint32))
+    po = xatlas.PackOptions()
+    po.texels_per_unit = 1.0 / texel_size
+    po.padding = 2
+    po.bilinear = True
+    po.blockAlign = True
+    atlas.generate(xatlas.ChartOptions(), po)
+    vmap, idx, uvs = atlas[0]
+    return vmap, idx.astype(np.int64), uvs.astype(np.float32), int(atlas.width), int(atlas.height)
 
 
 def rasterize_uv(ch):
@@ -381,7 +529,12 @@ def depth_buffers(chunks, keyframes, work, workers, max_dist):
 
 # ------------------------------------------------------------------------------------- 7 bake
 def bake(pos, nrm, keyframes, source, work, gpu_gb, max_angle=75.0, max_dist=30.0, exponent=8.0,
-         consensus_sigma=30.0):
+         consensus_sigma=30.0, depth_mode="gpu", load_threads=4, groups=None):
+    """depth_mode gpu: the occlusion depth of every keyframe is splatted from the texels on the GPU
+    (half resolution, nearest texel per pixel, holes filled from the 5x5 neighbourhood); cpu: depth
+    buffers rasterized from the mesh beforehand (depth_buffers, slower).
+    groups: texel counts of consecutive groups (the chunks); a keyframe only processes the groups
+    whose bounding box is within max_dist of the camera."""
     import cv2
     import torch
     dev = "cuda"
@@ -392,59 +545,168 @@ def bake(pos, nrm, keyframes, source, work, gpu_gb, max_angle=75.0, max_dist=30.
     n = len(pos)
     cos_max = float(np.cos(np.radians(max_angle)))
     CH = 4_000_000
+    if groups is None:
+        groups = [n]
+    offs = np.cumsum([0] + list(groups))
+    gbox = np.array([[pos[a:b].min(0), pos[a:b].max(0)] if b > a else [[np.inf] * 3, [np.inf] * 3]
+                     for a, b in zip(offs[:-1], offs[1:])])        # (groups, 2, 3)
+    stats = dict(texels=0)
+
+    corners = np.stack([np.where(np.array([(i >> b) & 1 for b in range(3)], bool), gbox[:, 1], gbox[:, 0])
+                        for i in range(8)], 1)                       # (groups, 8, 3)
+
+    def spans(r, R, t):
+        """Texel index ranges [s, e) of the groups that keyframe r can see: within max_dist and
+        not entirely behind the camera (the invisible region of a pinhole / double sphere camera
+        is a convex cone, so a box whose 8 corners are in it is invisible); merged, at most CH."""
+        d = np.linalg.norm(np.maximum(np.maximum(gbox[:, 0] - t, t - gbox[:, 1]), 0), axis=1)
+        pc = (corners - t) @ R
+        cam = kf_camera(r)
+        _, _, valid, _ = project(cam, pc.reshape(-1, 3))
+        seen = (d < max_dist) & valid.reshape(-1, 8).any(1)
+        out = []
+        for g in np.nonzero(seen)[0]:
+            a, b = int(offs[g]), int(offs[g + 1])
+            if out and out[-1][1] == a and b - out[-1][0] <= CH:
+                out[-1][1] = b
+            else:
+                out.append([a, b])
+        res = []
+        for a, b in out:
+            res += [(x, min(x + CH, b)) for x in range(a, b, CH)]
+        return res
+
+    depth_cache = {}        # keyframe id -> splatted depth (float16, GPU), reused by the consensus pass
+    border_cache = {}       # mask file -> distance to the masked region (static masks repeat)
+    depth_bytes = [0]
+    depth_budget = 0.6e9    # bytes of cached depth maps on the GPU
+
+    def splat_depth(cam, Rt, tt, sp):
+        Wf, Hf = cam["W"], cam["H"]
+        Hd, Wd = (Hf + 1) // 2, (Wf + 1) // 2
+        zb = torch.full((Hd * Wd + 1,), float("inf"), device=dev)   # last: dummy for invalid texels
+        for s0, e0 in sp:
+            u, w, ok, rng = project(cam, (pos_t[s0:e0] - tt) @ Rt, xp=torch)
+            ok &= (u >= 0) & (u < Wf) & (w >= 0) & (w < Hf) & (rng > 0.1)
+            idx = (w * Hd / Hf).long().clamp(0, Hd - 1) * Wd + (u * Wd / Wf).long().clamp(0, Wd - 1)
+            zb.scatter_reduce_(0, torch.where(ok, idx, Hd * Wd), rng, reduce="amin")
+        zb = zb[:-1].view(1, 1, Hd, Wd)
+        # holes between sparse texels (close to the camera): the nearest neighbour depth
+        filled = -torch.nn.functional.max_pool2d(-zb, 5, stride=1, padding=2)
+        zb = torch.where(torch.isinf(zb), filled, zb)
+        return zb[0, 0]
+
+    def load(r):
+        """Decoded image + mask of a keyframe (runs in a thread: cv2 releases the GIL)."""
+        cam = kf_camera(r)
+        Wf, Hf = cam["W"], cam["H"]
+        img = source.image(r)
+        if img is None:
+            return None
+        if img.shape[0] != Hf or img.shape[1] != Wf:
+            img = cv2.resize(img, (Wf, Hf), interpolation=cv2.INTER_AREA)
+        img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+        mask = source.mask(r)
+        if mask is not None and (mask.shape[0] != Hf or mask.shape[1] != Wf):
+            mask = cv2.resize(mask, (Wf, Hf), interpolation=cv2.INTER_NEAREST)
+        # distance to the masked region, cached by mask content (static masks repeat, also
+        # when nvblox stores a file per keyframe)
+        mkey = (hashlib.sha1(mask.tobytes()).hexdigest() if mask is not None else "", Hf, Wf)
+        return torch.from_numpy(img).pin_memory(), mask, mkey
+
+    def loaded():
+        from collections import deque
+        from concurrent.futures import ThreadPoolExecutor
+        ahead = 8
+        with ThreadPoolExecutor(load_threads) as ex:
+            q = deque((r, ex.submit(load, r)) for r in keyframes[:ahead])
+            nxt = ahead
+            while q:
+                r, fut = q.popleft()
+                if nxt < len(keyframes):
+                    q.append((keyframes[nxt], ex.submit(load, keyframes[nxt])))
+                    nxt += 1
+                yield r, fut.result()
+
+    poses = [kf_pose(r) for r in keyframes]
+    pt = torch.tensor(np.array([np.concatenate([R.ravel(), t]) for R, t in poses]), dtype=torch.float32, device=dev)
+    poses_t = [(row[:9].view(3, 3), row[9:]) for row in pt]
 
     def accumulate(ref):
         acc = torch.zeros((n, 3), device=dev)
         wsum = torch.zeros(n, device=dev)
-        for k, r in enumerate(keyframes):
-            R, t = kf_pose(r)
-            Rt = torch.tensor(R, dtype=torch.float32, device=dev)
-            tt = torch.tensor(t, dtype=torch.float32, device=dev)
+        for k, (r, data) in enumerate(loaded()):
+            if data is None:
+                continue
+            img, mask, mkey = data
+            R, t = poses[k]
+            Rt, tt = poses_t[k]
             cam = kf_camera(r)
             Wf, Hf = cam["W"], cam["H"]
-            img = source.image(r)
-            if img is None:
+            sp = spans(r, R, t)
+            if not sp:
                 continue
-            if img.shape[0] != Hf or img.shape[1] != Wf:
-                img = cv2.resize(img, (Wf, Hf), interpolation=cv2.INTER_AREA)
-            img_t = torch.from_numpy(cv2.cvtColor(img, cv2.COLOR_BGR2RGB)).to(dev).permute(2, 0, 1)[None].float()
-            mask = source.mask(r)
-            if mask is not None and (mask.shape[0] != Hf or mask.shape[1] != Wf):
-                mask = cv2.resize(mask, (Wf, Hf), interpolation=cv2.INTER_NEAREST)
-            valid = (mask > 0) if mask is not None else np.ones((Hf, Wf), bool)
-            bd_t = torch.from_numpy(cv2.distanceTransform(valid.astype(np.uint8), cv2.DIST_L2, 5)).to(dev)
-            zb = torch.from_numpy(np.load(f"{work}/depth/{r['id']}.npy").astype(np.float32)).to(dev)
+            stats["texels"] += sum(e - s_ for s_, e in sp)
+            img_t = img.to(dev, non_blocking=True).permute(2, 0, 1)[None].float()
+            bd_t = border_cache.get(mkey)
+            if bd_t is None:
+                valid = (mask > 0) if mask is not None else np.ones((Hf, Wf), bool)
+                bd_t = torch.from_numpy(cv2.distanceTransform(valid.astype(np.uint8), cv2.DIST_L2, 5)).to(dev)
+                if len(border_cache) < 64:
+                    border_cache[mkey] = bd_t
+            if depth_mode == "gpu":
+                zb = depth_cache.get(r["id"])
+                if zb is None:
+                    zb = splat_depth(cam, Rt, tt, sp)
+                    if depth_bytes[0] + zb.numel() * 2 <= depth_budget:
+                        depth_cache[r["id"]] = zb.half()
+                        depth_bytes[0] += zb.numel() * 2
+                else:
+                    zb = zb.float()
+            else:
+                zb = torch.from_numpy(np.load(f"{work}/depth/{r['id']}.npy").astype(np.float32)).to(dev)
             Hd, Wd = zb.shape
             border_w = 0.1 * min(Wf, Hf)
-            for s0 in range(0, n, CH):
-                p = pos_t[s0:s0 + CH]
+            pixel_angle = (Wf / Wd) / cam["fx"]
+            # 1. cheap test on all texels of the visible chunks; 2. one compaction (one GPU sync
+            # per keyframe); 3. the rest on the candidates only
+            cand = []
+            for s0, e0 in sp:
+                p = pos_t[s0:e0]
                 u, w, ok, rng = project(cam, (p - tt) @ Rt, xp=torch)
                 ok &= (u >= 0) & (u < Wf - 1) & (w >= 0) & (w < Hf - 1) & (rng < max_dist) & (rng > 0.2)
-                cosang = (nrm_t[s0:s0 + CH] * (tt - p)).sum(1) / rng
-                ok &= cosang >= cos_max
-                idx = torch.nonzero(ok).squeeze(1)
-                if len(idx) == 0:
-                    continue
-                ui, wi = u[idx], w[idx]
-                zd = zb[(wi * Hd / Hf).long().clamp(0, Hd - 1), (ui * Wd / Wf).long().clamp(0, Wd - 1)]
-                bdist = bd_t[wi.long(), ui.long()]
-                vis = (rng[idx] <= zd + 0.05 + 0.01 * rng[idx]) & (bdist > 0)
-                idx, ui, wi, bdist = idx[vis], ui[vis], wi[vis], bdist[vis]
-                if len(idx) == 0:
-                    continue
-                border = torch.minimum(torch.minimum(torch.minimum(ui, Wf - ui), torch.minimum(wi, Hf - wi)), bdist)
-                q = cosang[idx] * (border / border_w).clamp(max=1.0) / rng[idx].clamp(min=1.0)
-                wgt = q ** exponent
-                grid = torch.stack([ui / (Wf - 1) * 2 - 1, wi / (Hf - 1) * 2 - 1], 1)[None, None]
+                ok &= (nrm_t[s0:e0] * (tt - p)).sum(1) >= cos_max * rng
+                cand.append(torch.nonzero(ok).squeeze(1) + s0)
+            idx = torch.cat(cand) if len(cand) > 1 else cand[0]
+            if len(idx) == 0:
+                continue
+            for c0 in range(0, len(idx), CH):
+                gi = idx[c0:c0 + CH]
+                p = pos_t[gi]
+                u, w, _, rng = project(cam, (p - tt) @ Rt, xp=torch)
+                cosang = (nrm_t[gi] * (tt - p)).sum(1) / rng
+                zd = zb[(w * Hd / Hf).long().clamp(0, Hd - 1), (u * Wd / Wf).long().clamp(0, Wd - 1)]
+                bdist = bd_t[w.long(), u.long()]
+                tol = 0.05 + 0.01 * rng
+                if depth_mode == "gpu":
+                    # a splatted pixel holds the nearest texel of its footprint: on surfaces seen at
+                    # a grazing angle the depth varies by about r * pixel angle / cos within one
+                    # pixel, which must not count as occlusion
+                    tol = tol + 1.5 * rng * pixel_angle / cosang.clamp(min=0.25)
+                ok = (rng <= zd + tol) & (bdist > 0)
+                border = torch.minimum(torch.minimum(torch.minimum(u, Wf - u), torch.minimum(w, Hf - w)), bdist)
+                q = cosang * (border / border_w).clamp(max=1.0) / rng.clamp(min=1.0)
+                grid = torch.stack([u / (Wf - 1) * 2 - 1, w / (Hf - 1) * 2 - 1], 1)[None, None]
                 col = torch.nn.functional.grid_sample(img_t, grid, mode="bilinear", align_corners=True)[0, :, 0].T
-                wgt = torch.where((col >= 250).all(1), torch.zeros_like(wgt), wgt)
-                gi = idx + s0
+                ok &= ~(col >= 250).all(1)
+                wgt = torch.where(ok, q ** exponent, 0.0)
                 if ref is not None:
                     dist = ((col - ref[gi]) ** 2).mean(1).sqrt()
                     cons = torch.exp(-0.5 * (dist / consensus_sigma) ** 2).clamp(min=1e-4)
                     wgt = torch.where(torch.isnan(dist), wgt, wgt * cons)
-                acc.index_add_(0, gi, col * wgt[:, None])
-                wsum.index_add_(0, gi, wgt)
+                # every texel occurs once per keyframe: index_put is a plain (deterministic) add
+                acc[gi] += col * wgt[:, None]
+                wsum[gi] += wgt
             if k % 50 == 0:
                 progress("bake", pass_="consensus" if ref is not None else "first", done=k + 1,
                          of=len(keyframes), gpu_mib=int(torch.cuda.max_memory_allocated() / 2**20))
@@ -456,6 +718,7 @@ def bake(pos, nrm, keyframes, source, work, gpu_gb, max_angle=75.0, max_dist=30.
                           torch.full_like(acc, float("nan")))
         del acc, wsum
         acc, wsum = accumulate(ref)
+    progress("bake_stats", texel_views=stats["texels"], of=n * len(keyframes) * (2 if consensus_sigma > 0 else 1))
     rgb = torch.where((wsum > 0)[:, None], acc / wsum.clamp(min=1e-30)[:, None], torch.full_like(acc, -1.0))
     out = rgb.cpu().numpy()
     del pos_t, nrm_t, acc, wsum, rgb
@@ -493,10 +756,19 @@ def main(argv=None):
     ap.add_argument("--keep", type=float, default=0.1, help="fraction of the triangles to keep")
     ap.add_argument("--texel_size", type=float, default=0.02, help="m per texel")
     ap.add_argument("--smoothing_steps", type=int, default=3)
+    ap.add_argument("--smoothing", choices=["gpu", "meshlab"], default="gpu",
+                    help="two-step smoothing on the GPU (torch, ~10x faster, smoother) or with MeshLab")
     ap.add_argument("--min_component", type=float, default=0.25, help="m; smaller fragments are dropped")
     ap.add_argument("--jpeg_quality", type=int, default=85)
     ap.add_argument("--gpu_gb", type=float, default=3.0, help="GPU memory cap of the bake (torch)")
     ap.add_argument("--workers", type=int, default=6)
+    ap.add_argument("--depth", choices=["gpu", "cpu"], default="gpu",
+                    help="occlusion depth: splatted from the texels on the GPU (fast) or rasterized "
+                         "from the mesh on the CPU")
+    ap.add_argument("--mode", choices=["global", "chunked"], default="global",
+                    help="cleanup of the whole mesh at once (one core) or per chunk with --margin m "
+                         "of overlap in --workers processes (faster, same result)")
+    ap.add_argument("--margin", type=float, default=0.5, help="m of neighbouring mesh in chunked mode")
     ap.add_argument("--glb", action="store_true", help="also write mesh.glb of the whole map")
     ap.add_argument("--frame_id", default="", help="frame of the mesh (nvblox global_frame), stored in index.json")
     a = ap.parse_args(argv)
@@ -522,25 +794,41 @@ def main(argv=None):
     ref_tree = cKDTree(v0)
     c0 = c0 if c0 is not None else np.full((len(v0), 3), 180, np.uint8)
 
-    v, f, _ = cleanup_and_smooth(v0, f0, c0, a.min_component, a.smoothing_steps)
+    if a.mode == "chunked":
+        v, f = cleanup_chunked(v0, f0, a.chunk_size, a.margin, a.min_component, a.workers, ref_tree)
+    else:
+        v, f, ms = cleanup_global(v0, f0, a.min_component)
+    progress("cleaned", vertices=len(v), triangles=len(f), mode=a.mode)
+    if a.smoothing_steps > 0:
+        if a.smoothing == "gpu":
+            v = smooth_two_step_gpu(v, f, a.smoothing_steps, gpu_gb=a.gpu_gb)
+        else:
+            if a.mode == "chunked":
+                import pymeshlab as ml
+                ms = ml.MeshSet()
+                ms.add_mesh(ml.Mesh(vertex_matrix=v, face_matrix=f.astype(np.int32)))
+            ms.apply_coord_two_steps_smoothing(stepsmoothnum=a.smoothing_steps, normalthr=60,
+                                               stepnormalnum=20, stepfitnum=20)
+            v = ms.current_mesh().vertex_matrix().copy()
+        progress("smoothed", method=a.smoothing)
     f, flipped = orient_faces(v, f, ref_tree, n0)
-    progress("cleaned", vertices=len(v), triangles=len(f), flipped=round(float(flipped), 3))
+    chunks = process_chunks(split_chunks(v, f, a.chunk_size), a.keep, a.texel_size, ref_tree, n0, a.workers)
+    progress("simplified", chunks=len(chunks), triangles=int(sum(len(c["f"]) for c in chunks)),
+             flipped=round(float(flipped), 3), atlas_texels=int(sum(c["W"] * c["H"] for c in chunks)))
+    texels = [c.pop("texels") for c in chunks]
+    cpu = np.array([c.pop("cpu") for c in chunks])
+    progress("chunk_cpu", simplify=round(float(cpu[:, 0].sum()), 1), uv=round(float(cpu[:, 1].sum()), 1),
+             texels=round(float(cpu[:, 2].sum()), 1), slowest=round(float(cpu.sum(1).max()), 1))
 
-    chunks = split_and_simplify(v, f, a.chunk_size, a.keep, ref_tree, n0)
-    progress("simplified", chunks=len(chunks), triangles=int(sum(len(c["f"]) for c in chunks)))
-
-    chunks = unwrap(chunks, a.texel_size)
-    progress("unwrapped", texels=int(sum(c["W"] * c["H"] for c in chunks)))
-
-    tex_pix, tex_pos, tex_nrm = [], [], []
-    for ch in chunks:
-        pix, pos, nrm = rasterize_uv(ch)
-        tex_pix.append(pix); tex_pos.append(pos); tex_nrm.append(nrm)
+    tex_pix, tex_pos, tex_nrm = (list(x) for x in zip(*texels))
     counts = [len(p) for p in tex_pix]
     progress("texels", texels=int(sum(counts)))
 
-    depth_buffers(chunks, keyframes, work, a.workers, 30.0)
-    rgb = bake(np.concatenate(tex_pos), np.concatenate(tex_nrm), keyframes, source, work, a.gpu_gb)
+    if a.depth == "cpu":
+        depth_buffers(chunks, keyframes, work, a.workers, 30.0)
+        progress("depth", done=len(keyframes), of=len(keyframes))
+    rgb = bake(np.concatenate(tex_pos), np.concatenate(tex_nrm), keyframes, source, work, a.gpu_gb,
+               depth_mode=a.depth, groups=counts)
     colored = float(np.mean(rgb[:, 0] >= 0))
     progress("baked", keyframes=len(keyframes), colored=round(colored, 3))
 

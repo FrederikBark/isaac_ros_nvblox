@@ -101,7 +101,9 @@ class TexturedMeshExporter(Node):
             chunk_size=p('chunk_size', 8.0).value, keep=p('keep', 0.1).value,
             texel_size=p('texel_size', 0.02).value, smoothing_steps=p('smoothing_steps', 3).value,
             min_component=p('min_component', 0.25).value, jpeg_quality=p('jpeg_quality', 85).value,
-            gpu_gb=p('gpu_gb', 3.0).value, workers=p('workers', 6).value)
+            gpu_gb=p('gpu_gb', 3.0).value, workers=p('workers', 6).value,
+            mode=p('mode', 'global').value, margin=p('margin', 0.5).value,
+            smoothing=p('smoothing', 'gpu').value)
         self.write_glb = p('write_glb', False).value
         # Interval mode: an export is due export_interval s after the END of the last export
         # (automatic, ~/export or failed; at first: after node start), 0 = only on request. With
