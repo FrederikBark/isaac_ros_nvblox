@@ -105,6 +105,15 @@ class TexturedMeshExporter(Node):
             mode=p('mode', 'global').value, margin=p('margin', 0.5).value,
             smoothing=p('smoothing', 'gpu').value)
         self.write_glb = p('write_glb', False).value
+        # incremental: start from the last export, rebuild only chunks whose part of the nvblox
+        # mesh changed and re-texture chunks seen by new keyframes (~/export_full: everything)
+        self.incremental = bool(p('incremental', True).value)
+        self.incremental_args = dict(
+            change_tolerance=p('change_tolerance', 0.02).value,
+            change_min_vertices=p('change_min_vertices', 20).value,
+            change_margin=p('change_margin', 1.0).value,
+            update_distance=p('update_distance', 15.0).value)
+        self.force_full = False
         # Interval mode: an export is due export_interval s after the END of the last export
         # (automatic, ~/export or failed; at first: after node start), 0 = only on request. With
         # export_on_new_keyframes, only if new keyframes arrived since the last export (a robot
@@ -182,6 +191,7 @@ class TexturedMeshExporter(Node):
             if not self.cameras:
                 self.get_logger().warning('keyframe_source live, but no cameras configured')
         self.create_service(Trigger, '~/export', self.on_export, callback_group=cb)
+        self.create_service(Trigger, '~/export_full', self.on_export_full, callback_group=cb)
         self.create_service(Trigger, '~/resync', self.on_resync, callback_group=cb)
         self.save_ply = self.create_client(FilePath, f'{self.nvblox_node}/save_ply', callback_group=cb)
         self.get_params = self.create_client(GetParameters, f'{self.nvblox_node}/get_parameters',
@@ -347,7 +357,10 @@ class TexturedMeshExporter(Node):
         return response
 
     # ---------------------------------------------------------------------------- services
-    def on_export(self, request, response):
+    def on_export_full(self, request, response):
+        return self.on_export(request, response, full=True)
+
+    def on_export(self, request, response, full=False):
         with self.lock:
             if self.running:
                 response.success, response.message = False, 'an export is already running'
@@ -357,6 +370,7 @@ class TexturedMeshExporter(Node):
                 response.message = 'no keyframes recorded yet (see ~/status keyframes)'
                 return response
             self.running = True
+            self.force_full = full
         threading.Thread(target=self.export, daemon=True).start()
         response.success, response.message = True, 'export started, progress on ~/status'
         return response
@@ -467,6 +481,11 @@ class TexturedMeshExporter(Node):
             cmd += ['--frame_id', self.frame_id]
             for k, v in self.pipeline_args.items():
                 cmd += [f'--{k}', str(v)]
+            if self.incremental and not self.force_full and self.current_dir:
+                cmd += ['--previous', self.current_dir]
+                for k, v in self.incremental_args.items():
+                    cmd += [f'--{k}', str(v)]
+            self.force_full = False
             if self.write_glb:
                 cmd.append('--glb')
             env = dict(os.environ, PYTHONPATH=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))

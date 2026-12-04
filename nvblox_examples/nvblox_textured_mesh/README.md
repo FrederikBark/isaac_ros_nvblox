@@ -17,6 +17,7 @@ nvblox_node ──~/save_ply──► textured_mesh_exporter ──► pipeline.
 | Name | Type | |
 |---|---|---|
 | `~/export` | `std_srvs/Trigger` | start an export (returns at once, progress on `~/status`) |
+| `~/export_full` | `std_srvs/Trigger` | like `~/export`, but rebuild everything (no incremental export) |
 | `~/resync` | `std_srvs/Trigger` | republish all current chunks and the index |
 | `~/chunks` | `nvblox_msgs/TexturedMeshChunk` | new / changed / removed chunks; reliable, transient_local (depth `chunks_qos_depth`) |
 | `~/index` | `nvblox_msgs/TexturedMeshIndex` | latched; all chunk keys + versions, published after the chunks of a round |
@@ -115,13 +116,48 @@ camera (the rest takes the vertex color of the nvblox mesh). Seams: 16,720 borde
 are matched exactly by the neighbouring chunk (unmatched open edges are holes of the original mesh
 or the map boundary), normals identical across chunks.
 
+## Incremental export
+
+From the second export on (`incremental: true`, default), the pipeline starts from the previous
+export (`--previous`; its `cache/` holds the welded input mesh, the parameters, the keyframe list and
+the border vertices of every chunk):
+
+- **rebuilt:** chunks whose part of the nvblox mesh moved by more than `change_tolerance` (at least
+  `change_min_vertices` clustered vertices within `change_margin`), and new chunks. Cleanup and
+  smoothing run on them plus their neighbours; vertices on the border to a kept chunk are pinned to
+  the stored positions and normals, so there are no cracks or shading seams against kept chunks;
+- **re-textured:** kept chunks within `update_distance` of an added or removed keyframe (stored
+  geometry, new texture);
+- **reused:** everything else, hard-linked, same version, not re-sent.
+
+A full export runs when there is no previous export, the parameters changed, or on `~/export_full`.
+Re-textured and rebuilt chunks use all keyframes, so they match a full export; reused chunks keep
+the texture they had (a full export would also give them views of keyframes further than
+`update_distance` away).
+
+Measured on tunnel_loop (72 chunks, 290 keyframes; full export 46-48 s):
+
+| Change since the last export | rebuilt / re-textured / reused | Time |
+|---|---|---|
+| nothing | 0 / 0 / 72 | 6-8 s |
+| 1.5 m of mesh removed, same keyframes | 2 / 0 / 70 | 23-25 s |
+| 3 m removed, 1 m box added, all vertices moved 0.5 mm, 90 new keyframes | 10 / 32 / 30 | 43 s |
+
+Borders between kept and rebuilt chunks match exactly (same open edges as a full export, normals
+identical). Rebuilt chunks differ from a full export by ~1 grey level in the texture. Kept chunks
+are not re-textured when nearby geometry is only removed (occlusion changes slightly, ~1 grey
+level). Most of the remaining time is loading the mesh and the per-keyframe image decoding of the
+bake. The first bake pass keeps its samples on the GPU (up to a quarter of `gpu_gb`) so the
+consensus pass does not decode the images again. In incremental exports all of them fit,
+in a full export of tunnel_loop about an eighth.
+
 Background and the comparison of smoothing / simplification variants: `PostMeshColoring.MD`
 (plan item 3) in the repository root.
 
 ## Limits / next steps
 
-- The interval mode re-runs the whole pipeline (~45 s for this map) and sends only changed
-  chunks; an incremental mode would re-process only chunks whose nvblox blocks changed.
+- Incremental exports compare against the previous export's mesh; areas nvblox changes slowly
+  (a few mm per export) are only rebuilt once the change exceeds `change_tolerance`.
 - Texture: JPEG only (`texture_format`); KTX2 (GPU-compressed, mipmapped) once an encoder is
   installed, if the viewer needs it.
 - No exposure / vignetting correction in the bake yet (the post coloring's photometric calibration

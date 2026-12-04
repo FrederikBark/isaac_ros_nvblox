@@ -44,6 +44,14 @@ textured_mesh_exporter:
     mode: global                     # mesh cleanup of the whole mesh at once (one core) or
                                      # chunked: per chunk in `workers` processes (same result)
     margin: 0.5                      # m of neighbouring mesh around a chunk in chunked mode
+    # incremental export (from the second export on): rebuild only chunks whose part of the nvblox
+    # mesh changed, re-texture kept chunks near added / removed keyframes, reuse the rest;
+    # ~/export_full forces a full export (also done when the parameters above change)
+    incremental: true
+    change_tolerance: 0.02           # m; vertices moved less than this count as unchanged
+    change_min_vertices: 20          # changed vertices (clustered, isolated ones ignored) per chunk
+    change_margin: 1.0               # m; a change this close to a chunk rebuilds it
+    update_distance: 15.0            # m; kept chunks within this of a new keyframe are re-textured
     write_glb: false                 # also write mesh.glb of the whole map
     export_interval: 0.0             # s; > 0: export periodically (only changed chunks are sent)
     export_on_new_keyframes: true    # interval mode: only if nvblox recorded new keyframes
