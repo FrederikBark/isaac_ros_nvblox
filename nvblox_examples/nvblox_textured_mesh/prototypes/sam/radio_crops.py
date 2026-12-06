@@ -33,6 +33,67 @@ import radio_classes as RC                            # noqa: E402
 from nvblox_textured_mesh import pipeline as P       # noqa: E402
 
 
+def persp_crop(img_t, cam, Rt, tt, pts, S, pad):
+    """Undistorted crop of S x S px: a virtual pinhole camera at the keyframe pose looking at the centroid
+    direction of the world points pts, field of view from their angular extent (98 % quantile, + pad),
+    resampled from img_t (1 x 3 x H x W, 0..1). Returns (crop, crop with the pixels outside the
+    projected points greyed), both 3 x S x S."""
+    import torch
+    dev = img_t.device
+    Hf, Wf = img_t.shape[-2:]
+    pc = (pts - tt) @ Rt
+    pn = torch.nn.functional.normalize(pc, dim=1)
+    z = torch.nn.functional.normalize(pn.mean(0), dim=0)
+    a = torch.acos((pn @ z).clamp(-1, 1))
+    ang = torch.quantile(a, 0.98) if len(a) < 2**24 else a.max()
+    half = min(max(float(ang) * (1 + pad) + np.radians(2), np.radians(8)), np.radians(65))
+    f = (S / 2) / np.tan(half)
+    x = torch.nn.functional.normalize(torch.linalg.cross(torch.tensor([0.0, 1.0, 0.0], device=dev), z), dim=0)
+    y = torch.linalg.cross(z, x)
+    g = torch.arange(S, device=dev).float() + 0.5 - S / 2
+    gy, gx = torch.meshgrid(g / f, g / f, indexing="ij")
+    rays = gx[..., None] * x + gy[..., None] * y + z
+    u, v, _, _ = P.project(cam, rays.view(-1, 3), xp=torch)
+    grid = torch.stack([(u + 0.5) / Wf * 2 - 1, (v + 0.5) / Hf * 2 - 1], -1).view(1, S, S, 2)
+    cp = torch.nn.functional.grid_sample(img_t, grid, mode="bilinear", align_corners=False)[0]
+    pv = pc @ torch.stack([x, y, z]).T
+    uu = (f * pv[:, 0] / pv[:, 2] + S / 2).long().clamp(0, S - 1)
+    vv = (f * pv[:, 1] / pv[:, 2] + S / 2).long().clamp(0, S - 1)
+    fm = torch.zeros(S * S, device=dev); fm[vv * S + uu] = 1
+    dil = max(3, int(S / 48) * 2 + 1)
+    fm = torch.nn.functional.max_pool2d(fm.view(1, 1, S, S), dil, 1, dil // 2)[0] > 0
+    return cp, torch.where(fm, cp, torch.full_like(cp, 0.5))
+
+
+GROUND = ["floor", "pavement", "road", "grass", "cobblestone ground", "curb", "stairs", "flower bed"]
+CEIL = ["ceiling", "roof"]
+VERT = ["wall", "building facade", "window", "door", "glass door", "gate", "fence", "sign", "railing"]
+
+
+def class_groups(classes):
+    """Allowed classes per geometry group (up / down / vertical / other)."""
+    groups = {"up": GROUND, "down": CEIL, "vertical": VERT,
+              "other": [c for c in classes if c not in GROUND + CEIL] + ["stairs", "flower bed"]}
+    return {k: [c for c in dict.fromkeys(v) if c in classes] for k, v in groups.items()}
+
+
+def geometry_group(normals):
+    """Area-weighted (texel) normals of an object (world z up) -> (group, planarity, normal z)."""
+    mn = normals.mean(0)
+    Rl, nz = float(mn.norm()), float(mn[2] / mn.norm().clamp(min=1e-6))
+    grp = ("up" if nz > 0.8 else "down" if nz < -0.8 else "vertical" if abs(nz) < 0.35 else "other") if Rl > 0.75 else "other"
+    return grp, round(Rl, 3), round(nz, 3)
+
+
+def gated_class(sim, classes, groups, group):
+    """Best class within the geometry group; returns (class, similarity, margin to the 2nd in the group)."""
+    import torch
+    allowed = torch.tensor([classes.index(c) for c in groups[group]], device=sim.device)
+    sv, si = torch.topk(sim[allowed], min(2, len(allowed)))
+    margin = float(sv[0] - sv[1]) if len(sv) > 1 else 1.0
+    return classes[int(allowed[si[0]])], round(float(sv[0]), 4), round(margin, 4)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("export"); ap.add_argument("keyframes"); ap.add_argument("labels"); ap.add_argument("out")
@@ -116,7 +177,6 @@ def main():
     n_crops = 0
     t_net = 0.0
     S_ = a.crop
-    gy, gx = torch.meshgrid(torch.arange(S_, device=dev).float() + 0.5, torch.arange(S_, device=dev).float() + 0.5, indexing="ij")
     for ri, items in sorted(by_kf.items()):
         r = src.rows[ri]
         img = cv2.cvtColor(cv2.imread(f"{a.keyframes}/{r['image_file']}"), cv2.COLOR_BGR2RGB)
@@ -132,30 +192,8 @@ def main():
             X0, Y0 = int(max(0, cx - side / 2)), int(max(0, cy - side / 2))
             X1, Y1 = int(min(Wf, cx + side / 2)), int(min(Hf, cy + side / 2))
             fish.append(torch.nn.functional.interpolate(img_t[:, :, Y0:Y1, X0:X1], size=(S_, S_), mode="bilinear", antialias=True)[0])
-            # virtual pinhole camera looking at the object
-            pc = (pos_t[tid] - tt) @ Rt
-            pn = torch.nn.functional.normalize(pc, dim=1)
-            z = torch.nn.functional.normalize(pn.mean(0), dim=0)
-            ang = torch.quantile(torch.acos((pn @ z).clamp(-1, 1)), 0.98) if len(pn) < 2**24 else torch.acos((pn @ z).clamp(-1, 1)).max()
-            half = float(ang) * (1 + a.pad) + np.radians(2)
-            half = min(max(half, np.radians(8)), np.radians(65))
-            f = (S_ / 2) / np.tan(half)
-            yc = torch.tensor([0.0, 1.0, 0.0], device=dev)
-            x = torch.nn.functional.normalize(torch.linalg.cross(yc, z), dim=0)
-            y = torch.linalg.cross(z, x)
-            rays = ((gx - S_ / 2) / f)[..., None] * x + ((gy - S_ / 2) / f)[..., None] * y + z
-            u, v, ok, _ = P.project(cam, rays.view(-1, 3), xp=torch)
-            grid = torch.stack([(u + 0.5) / Wf * 2 - 1, (v + 0.5) / Hf * 2 - 1], -1).view(1, S_, S_, 2)
-            cp = torch.nn.functional.grid_sample(img_t, grid, mode="bilinear", align_corners=False)[0]
-            persp.append(cp)
-            Rv = torch.stack([x, y, z])
-            pv_ = pc @ Rv.T
-            uu = (f * pv_[:, 0] / pv_[:, 2] + S_ / 2).long().clamp(0, S_ - 1)
-            vv = (f * pv_[:, 1] / pv_[:, 2] + S_ / 2).long().clamp(0, S_ - 1)
-            fm = torch.zeros(S_ * S_, device=dev); fm[vv * S_ + uu] = 1
-            dil = max(3, int(S_ / 48) * 2 + 1)
-            fm = torch.nn.functional.max_pool2d(fm.view(1, 1, S_, S_), dil, 1, dil // 2)[0] > 0
-            masked.append(torch.where(fm, cp, torch.full_like(cp, 0.5)))
+            cp, cm = persp_crop(img_t, cam, Rt, tt, pos_t[tid], S_, a.pad)
+            persp.append(cp); masked.append(cm)
             if g not in sheet_crop:
                 sheet_crop[g] = [(c.permute(1, 2, 0).clamp(0, 1) * 255).byte().cpu().numpy() for c in (fish[-1], persp[-1], masked[-1])]
         t = time.time()
@@ -172,20 +210,8 @@ def main():
         n_crops += 3 * len(items)
     print(f"pass 2: {n_crops} crops, {1000 * t_net / n_crops:.1f} ms per crop, GPU {torch.cuda.max_memory_allocated() / 2**20:.0f} MiB", flush=True)
     # geometry group per object from the texel normals (world z up)
-    GROUND = ["floor", "pavement", "road", "grass", "cobblestone ground", "curb", "stairs", "flower bed"]
-    CEIL = ["ceiling", "roof"]
-    VERT = ["wall", "building facade", "window", "door", "glass door", "gate", "fence", "sign", "railing"]
-    groups = {"up": GROUND, "down": CEIL, "vertical": VERT,
-              "other": [c for c in classes if c not in GROUND + CEIL] + ["stairs", "flower bed"]}
-    groups = {k: [c for c in dict.fromkeys(v) if c in classes] for k, v in groups.items()}
-    nrm_c = nrm_t
-    geo = {}
-    for g in best:
-        nn_ = nrm_c[lab_t == g]
-        mn = nn_.mean(0)
-        Rl, nz = float(mn.norm()), float(mn[2] / mn.norm().clamp(min=1e-6))
-        geo[g] = ("up" if nz > 0.8 else "down" if nz < -0.8 else "vertical" if abs(nz) < 0.35 else "other") if Rl > 0.75 else "other"
-        geo[g] = (geo[g], round(Rl, 3), round(nz, 3))
+    groups = class_groups(classes)
+    geo = {g: geometry_group(nrm_t[lab_t == g]) for g in best}
     ids, counts = np.unique(label[label > 0], return_counts=True)
     tex = dict(zip(ids.tolist(), counts.tolist()))
     res = {}
@@ -197,9 +223,7 @@ def main():
             tv, ti = torch.topk(s_, 3)
             d = res.setdefault(g, dict(texels=tex.get(g, 0), geometry=geo[g]))
             d[name] = [[classes[i], round(v, 4)] for i, v in zip(ti.tolist(), tv.tolist())]
-            allowed = torch.tensor([classes.index(c) for c in groups[geo[g][0]]], device=dev)
-            j = allowed[torch.argmax(s_[allowed])]
-            d[name + "+geo"] = [classes[int(j)], round(float(s_[j]), 4)]
+            d[name + "+geo"] = list(gated_class(s_, classes, groups, geo[g][0]))
     json.dump(dict(classes=classes, groups=groups, objects=res), open(f"{a.out}/objects.json", "w"), indent=1)
     import collections
     for name in variants:

@@ -573,6 +573,26 @@ the masked crop usable. Cost: 22 ms per keyframe for view selection, ~8 ms per 3
 crops per view here), ~1 GB GPU. Good enough as a class per object with a confidence; open: a
 larger model, the margin as confidence, re-classifying when an object's views improve.
 
+### 3.13 Combined online loop: SAM objects + RADIO classes (2026-12-06)
+
+`online_labels.py --classify`: after the votes of a keyframe, every object with confirmed texels in
+view gets a view score (visible texels, less near the fisheye border); if it beats the object's
+worst kept view (top 3), a perspective crop and a masked crop are cut from the same image (at
+most 8 objects per keyframe, largest improvement first) and encoded by C-RADIOv3-B in one batch.
+The class is the geometry-restricted best match of the summed view features (§3.12), available
+at any time.
+
+| | ms per keyframe | GPU (device, whole process) |
+|---|---|---|
+| SAM objects (encode 47, visibility 13, prompts 33, discovery 130, vote 3) | 226 | |
+| RADIO views and classes | 79 (~10 crops per keyframe) | |
+| total, without image loading | **305** (~3.3 keyframes/s) | 3.9 GB with discovery batches of 64, **2.8 GB** with 32 (same speed) |
+
+Same 143 objects as §3.11, all classified; 15/18 on the judged objects (= the offline result).
+Class map: windows, walls, façade base, trees and ground as expected; a glazed door as window.
+Budget with nvblox (~3.3 GB): 2.8 + 3.3 ≈ 6.1 GB, below 7 GB, but not together with the textured
+export's bake (~3 GB): the label loop has to pause during an export.
+
 ## 4. Implementation order
 
 1. **`InstanceLayer` + integrator, no association** (3.1). Feed ground-truth instance images with

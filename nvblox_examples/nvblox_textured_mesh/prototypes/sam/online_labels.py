@@ -59,6 +59,12 @@ def main():
     ap.add_argument("--gpu_gb", type=float, default=3.0)
     ap.add_argument("--limit", type=int, default=0, help="stop after this many keyframes (timing)")
     ap.add_argument("--debug_every", type=int, default=0, help="write an overlay image every n keyframes")
+    ap.add_argument("--disc_batch", type=int, default=64, help="discovery points per SAM call (GPU peak)")
+    ap.add_argument("--classify", action="store_true", help="RADIO class per object from its best views (radio_crops.py)")
+    ap.add_argument("--views", type=int, default=3, help="views kept per object for the class")
+    ap.add_argument("--max_crops", type=int, default=8, help="crops per keyframe (objects whose view improves most)")
+    ap.add_argument("--min_view", type=int, default=150, help="visible texels of an object for a view")
+    ap.add_argument("--gt", default="", help="{object: [classes]} json -> accuracy (object IDs of the same run)")
     a = ap.parse_args()
     import cv2, torch
     from torchvision.ops.boxes import batched_nms
@@ -70,6 +76,17 @@ def main():
     pred = SAM2ImagePredictor(build_sam2(
         "configs/sam2.1/sam2.1_hiera_s.yaml",
         os.path.expanduser("~/ISAAC_ROS_WS/venvs/sam/weights/sam2.1_hiera_small.pt"), device=dev))
+    if a.classify:
+        import radio_crops as RCR
+        import radio_classes as RC
+        classes = [c.strip() for c in RC.CLASSES.split(",")]
+        os.makedirs(a.out, exist_ok=True)
+        temb = torch.from_numpy(RC.text_embeddings(classes, os.path.dirname(os.path.abspath(a.out)))).to(dev)
+        radio = torch.hub.load(RC.RADIO, "radio_model", source="local", version="c-radio_v3-b", progress=False,
+                               skip_validation=True, adaptor_names=["siglip2"])
+        radio.adaptors["siglip2"].text_model = None
+        radio = radio.eval().to(dev)
+        views = {}           # object -> list of (score, feature), best first
     t0 = time.time()
     idx, pos, nrm, chunks = LB.texels(a.export)
     print(f"{len(pos)} texels in {len(chunks)} chunks ({time.time() - t0:.1f} s)", flush=True)
@@ -83,9 +100,13 @@ def main():
     src = P.KeyframeSource(a.keyframes)
     rows = src.rows[:a.limit] if a.limit else src.rows
     T = dict(load=0.0, encode=0.0, visibility=0.0, prompts=0.0, discovery=0.0, vote=0.0)
+    if a.classify:
+        T["classify"] = 0.0
     stats = dict(keyframes=0, matched=0, created=0, dropped=0, prompts=0, accepted=0,
                  discovery_runs=0, discovery_points=0, discovered=0)
     mask_cache = {}
+    if a.classify:
+        stats["crops"] = 0
     if a.debug_every:
         os.makedirs(f"{a.out}/debug", exist_ok=True)
 
@@ -95,7 +116,8 @@ def main():
 
     for r in rows:
         t = time.time()
-        img = cv2.imread(f"{a.keyframes}/{r['image_file']}")
+        img_full = cv2.imread(f"{a.keyframes}/{r['image_file']}")
+        img = img_full
         img = cv2.cvtColor(cv2.resize(img, None, fx=a.scale, fy=a.scale, interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2RGB)
         H, W = img.shape[:2]
         cam = P.kf_camera(r, W / int(r["width"]))
@@ -180,8 +202,8 @@ def main():
                 gpts = gpts[free[gpts[:, 1].long() * W + gpts[:, 0].long()]]
                 stats["discovery_runs"] += 1; stats["discovery_points"] += len(gpts)
                 keep_m, keep_s, keep_b = [], [], []
-                for b in range(0, len(gpts), 64):
-                    p_ = gpts[b:b + 64, None, :]
+                for b in range(0, len(gpts), a.disc_batch):
+                    p_ = gpts[b:b + a.disc_batch, None, :]
                     with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
                         _, coords, labels, _ = pred._prep_prompts(p_, torch.ones(p_.shape[:2], dtype=torch.int, device=dev),
                                                                   None, None, normalize_coords=True)
@@ -238,6 +260,44 @@ def main():
             mm = g_of > 0
             LB.vote(id1, w1, id2, w2, vv_[mm], g_of[mm])
         t6 = sync(); T["vote"] += t6 - t5
+        if a.classify:
+            # --- 6. views for the classes: objects (confirmed votes) in this keyframe whose view beats their worst kept one
+            oc = torch.where((w1[vis] >= 2) & (w1[vis] > w2[vis]), id1[vis], 0).long()
+            sc_ = oc > 0
+            if sc_.any():
+                o_c, pv_c, vis_c = oc[sc_], pv[sc_], vis[sc_]
+                ids, inv, cnt = torch.unique(o_c, return_inverse=True, return_counts=True)
+                cx = torch.zeros(len(ids), device=dev).index_add_(0, inv, (pv_c % W).float()) / cnt
+                cy = torch.zeros(len(ids), device=dev).index_add_(0, inv, (pv_c // W).float()) / cnt
+                rad = torch.sqrt((cx / W - 0.5) ** 2 + (cy / H - 0.5) ** 2) / 0.5
+                score = (cnt.float() * (1.0 - 0.6 * rad.clamp(max=1.0))).tolist()
+                cand = []
+                for j, (g, c_) in enumerate(zip(ids.tolist(), cnt.tolist())):
+                    if c_ < a.min_view:
+                        continue
+                    lst = views.get(g, [])
+                    worst = lst[-1][0] if len(lst) >= a.views else 0.0
+                    if score[j] > worst:
+                        cand.append((score[j] / max(worst, 1.0), j, g))
+                cand = sorted(cand, reverse=True)[:a.max_crops]
+                if cand:
+                    img_t = torch.from_numpy(cv2.cvtColor(img_full, cv2.COLOR_BGR2RGB)).to(dev).permute(2, 0, 1)[None].float() / 255
+                    camf = P.kf_camera(r, 1.0)
+                    R_, tr_ = P.kf_pose(r)
+                    Rt_ = torch.from_numpy(R_.astype(np.float32)).to(dev); tt_ = torch.from_numpy(tr_.astype(np.float32)).to(dev)
+                    batch = []
+                    for _, j, g in cand:
+                        cp, cm = RCR.persp_crop(img_t, camf, Rt_, tt_, pos_t[vis_c[inv == j]], 384, 0.3)
+                        batch += [cp, cm]
+                    with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+                        sm, _ = radio(torch.stack(batch))["siglip2"]
+                    sm = torch.nn.functional.normalize(sm.float(), dim=-1)
+                    for i_, (_, j, g) in enumerate(cand):
+                        f_ = torch.nn.functional.normalize(sm[2 * i_] + sm[2 * i_ + 1], dim=0)
+                        lst = views.setdefault(g, [])
+                        lst.append((score[j], f_)); lst.sort(key=lambda x: -x[0]); del lst[a.views:]
+                    stats["crops"] += 2 * len(cand)
+            T["classify"] += sync() - t6
         stats["keyframes"] += 1
         k = stats["keyframes"]
         if a.debug_every and k % a.debug_every == 0:
@@ -263,6 +323,44 @@ def main():
           "ms per keyframe: " + ", ".join(f"{q} {1000 * s / k:.0f}" for q, s in T.items()) +
           f" (total {1000 * sum(T.values()) / k:.0f}); GPU peak {torch.cuda.max_memory_allocated() / 2**20:.0f} MiB", flush=True)
     LB.write_labels(label, chunks, a.export, a.out)
+    if a.classify:
+        import collections, json, colorsys
+        groups = RCR.class_groups(classes)
+        lab_t = torch.from_numpy(label.astype(np.int64)).to(dev)
+        res = {}
+        for g in final.tolist():
+            if g not in views:
+                continue
+            f_ = torch.nn.functional.normalize(sum(v[1] for v in views[g]), dim=0)
+            sim = f_ @ temb.T
+            geo = RCR.geometry_group(nrm_t[lab_t == g])
+            cls, sv, margin = RCR.gated_class(sim, classes, groups, geo[0])
+            tv, ti = torch.topk(sim, 3)
+            res[g] = dict(cls=cls, sim=sv, margin=margin, geometry=geo, views=len(views[g]),
+                          text_only=[[classes[i], round(v, 4)] for i, v in zip(ti.tolist(), tv.tolist())],
+                          texels=int((label == g).sum()))
+        json.dump(dict(classes=classes, groups=groups, objects=res), open(f"{a.out}/classes.json", "w"), indent=1)
+        print("classes:", dict(collections.Counter(d["cls"] for d in res.values()).most_common()),
+              f"({len(res)} of {len(final)} objects; no view: {len(final) - len(res)})")
+        if a.gt:
+            gt = {int(k): v for k, v in json.load(open(a.gt)).items()}
+            ok = [g for g in gt if g in res and res[g]["cls"] in gt[g]]
+            print(f"accuracy (gt objects): {len(ok)}/{len(gt)}; wrong: " +
+                  ", ".join(f"{g}:{res[g]['cls']}" for g in gt if g in res and g not in ok) +
+                  ("; missing: " + ",".join(str(g) for g in gt if g not in res) if any(g not in res for g in gt) else ""))
+        # class map export: texels colored by class
+        lut = np.zeros(int(label.max()) + 1, np.int64)
+        for g, d in res.items():
+            lut[g] = classes.index(d["cls"]) + 1
+        LB.write_labels(lut[label], chunks, a.export, f"{a.out}/classes")
+        pal = (np.array([colorsys.hsv_to_rgb((i * 0.618034) % 1.0, 0.75, 0.95) for i in range(len(classes) + 1)]) * 255)
+        used = sorted({d["cls"] for d in res.values()}, key=classes.index)
+        leg = np.full((34 * ((len(used) + 3) // 4) + 10, 1400, 3), 255, np.uint8)
+        for i, c in enumerate(used):
+            x0, y0 = (i % 4) * 350 + 10, (i // 4) * 34 + 8
+            cv2.rectangle(leg, (x0, y0), (x0 + 26, y0 + 24), tuple(int(v) for v in pal[classes.index(c) + 1][::-1]), -1)
+            cv2.putText(leg, f"{c} ({sum(1 for d in res.values() if d['cls'] == c)})", (x0 + 34, y0 + 20), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 0), 2)
+        cv2.imwrite(f"{a.out}/classes/legend.png", leg)
 
 
 if __name__ == "__main__":
