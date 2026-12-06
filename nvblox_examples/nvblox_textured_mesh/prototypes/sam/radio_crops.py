@@ -7,10 +7,19 @@ radio_crops.py <export_dir> <keyframe_dir> <label_dir> <out_dir> [--views 3] [--
 
 Pass 1 (no network): visibility per keyframe, per object its bbox and visible texel count; the K best
 views per object are kept (online: a fixed-size top-K per object, updated per keyframe).
-Pass 2: per view two crops, with context (bbox + 30 %) and masked (pixels outside the object's
-projected texels greyed); 384 px, batched. Features averaged over views and normalized.
+Pass 2: per view, crops of 384 px, batched:
+  fisheye   bbox + 30 % cut from the fisheye image (context)
+  persp     undistorted: a virtual pinhole camera looking at the object's centroid, field of view from
+            the angular extent of its visible texels (+ 30 %), resampled from the fisheye (context)
+  masked    the persp crop with the pixels outside the object's projected texels greyed
+  combined  persp + masked features
+Features are averaged over views and normalized. Each variant is also scored with the class set
+restricted by geometry (area-weighted texel normals of the whole object: planar and facing up ->
+ground classes, facing down -> ceiling, vertical -> wall-like classes, else the rest).
+--gt <json>: {object: [acceptable classes]} -> accuracy per variant.
 
-out_dir/objects.json   per object and variant: class, top-3 with similarities
+out_dir/objects.json   per object and variant: class, top-3 with similarities; geometry group
+out_dir/features.npz   per variant: object ids, features (for offline re-scoring)
 out_dir/sheet.jpg      contact sheet of the largest objects: best crop + predicted classes
 """
 import argparse, json, os, sys, time
@@ -34,6 +43,8 @@ def main():
     ap.add_argument("--min_texels", type=int, default=150, help="visible texels for a usable view")
     ap.add_argument("--sheet", type=int, default=48, help="objects on the contact sheet")
     ap.add_argument("--gpu_gb", type=float, default=2.0)
+    ap.add_argument("--gt", default="")
+    ap.add_argument("--sheet_offset", type=int, default=0)
     a = ap.parse_args()
     import cv2, torch
     classes = [c.strip() for c in a.classes.split(",") if c.strip()]
@@ -49,7 +60,7 @@ def main():
     cos_max = float(np.cos(np.radians(85.0)))
     src = P.KeyframeSource(a.keyframes)
     mask_cache = {}
-    best = {}            # object -> list of (score, keyframe row index, bbox full res, pixel footprint (half res))
+    best = {}            # object -> list of (score, keyframe row index, bbox full res, visible texel indices)
     t0 = time.time()
     for ri, r in enumerate(src.rows):
         Wf, Hf = int(r["width"]), int(r["height"])
@@ -85,7 +96,7 @@ def main():
             g = int(ids[j]); sc = float(score[j])
             lst = best.setdefault(g, [])
             if len(lst) < a.views or sc > lst[-1][0]:
-                fp = pv[inv == j].cpu().numpy()
+                fp = vis[s][inv == j]
                 lst.append((sc, ri, (2 * float(x0[j]), 2 * float(y0[j]), 2 * float(x1[j]) + 2, 2 * float(y1[j]) + 2), fp))
                 lst.sort(key=lambda x: -x[0]); del lst[a.views:]
     t1 = time.time()
@@ -99,70 +110,118 @@ def main():
     for g, lst in best.items():
         for sc, ri, bb, fp in lst:
             by_kf.setdefault(ri, []).append((g, bb, fp))
-    feats = {k: {} for k in ("context", "masked", "patch")}
+    variants = ("fisheye", "persp", "masked", "combined")
+    feats = {k: {} for k in variants}
     sheet_crop = {}
     n_crops = 0
     t_net = 0.0
+    S_ = a.crop
+    gy, gx = torch.meshgrid(torch.arange(S_, device=dev).float() + 0.5, torch.arange(S_, device=dev).float() + 0.5, indexing="ij")
     for ri, items in sorted(by_kf.items()):
         r = src.rows[ri]
         img = cv2.cvtColor(cv2.imread(f"{a.keyframes}/{r['image_file']}"), cv2.COLOR_BGR2RGB)
         Hf, Wf = img.shape[:2]
-        W, H = Wf // 2, Hf // 2
-        ctx, msk = [], []
-        for g, (x0, y0, x1, y1), fp in items:
-            w_, h_ = x1 - x0, y1 - y0
-            side = max(w_, h_) * (1 + a.pad)
+        img_t = torch.from_numpy(img).to(dev).permute(2, 0, 1)[None].float() / 255
+        cam = P.kf_camera(r, 1.0)
+        R, tr = P.kf_pose(r)
+        Rt = torch.from_numpy(R.astype(np.float32)).to(dev); tt = torch.from_numpy(tr.astype(np.float32)).to(dev)
+        fish, persp, masked = [], [], []
+        for g, (x0, y0, x1, y1), tid in items:
+            side = max(x1 - x0, y1 - y0) * (1 + a.pad)
             cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
             X0, Y0 = int(max(0, cx - side / 2)), int(max(0, cy - side / 2))
             X1, Y1 = int(min(Wf, cx + side / 2)), int(min(Hf, cy + side / 2))
-            crop = img[Y0:Y1, X0:X1]
-            fm = np.zeros((H, W), np.uint8); fm[fp // W, fp % W] = 1
-            fm = cv2.dilate(cv2.resize(fm, (Wf, Hf), interpolation=cv2.INTER_NEAREST), np.ones((9, 9), np.uint8))[Y0:Y1, X0:X1] > 0
-            mc = crop.copy(); mc[~fm] = 128
-            ctx.append(cv2.resize(crop, (a.crop, a.crop), interpolation=cv2.INTER_AREA))
-            msk.append(cv2.resize(mc, (a.crop, a.crop), interpolation=cv2.INTER_AREA))
+            fish.append(torch.nn.functional.interpolate(img_t[:, :, Y0:Y1, X0:X1], size=(S_, S_), mode="bilinear", antialias=True)[0])
+            # virtual pinhole camera looking at the object
+            pc = (pos_t[tid] - tt) @ Rt
+            pn = torch.nn.functional.normalize(pc, dim=1)
+            z = torch.nn.functional.normalize(pn.mean(0), dim=0)
+            ang = torch.quantile(torch.acos((pn @ z).clamp(-1, 1)), 0.98) if len(pn) < 2**24 else torch.acos((pn @ z).clamp(-1, 1)).max()
+            half = float(ang) * (1 + a.pad) + np.radians(2)
+            half = min(max(half, np.radians(8)), np.radians(65))
+            f = (S_ / 2) / np.tan(half)
+            yc = torch.tensor([0.0, 1.0, 0.0], device=dev)
+            x = torch.nn.functional.normalize(torch.linalg.cross(yc, z), dim=0)
+            y = torch.linalg.cross(z, x)
+            rays = ((gx - S_ / 2) / f)[..., None] * x + ((gy - S_ / 2) / f)[..., None] * y + z
+            u, v, ok, _ = P.project(cam, rays.view(-1, 3), xp=torch)
+            grid = torch.stack([(u + 0.5) / Wf * 2 - 1, (v + 0.5) / Hf * 2 - 1], -1).view(1, S_, S_, 2)
+            cp = torch.nn.functional.grid_sample(img_t, grid, mode="bilinear", align_corners=False)[0]
+            persp.append(cp)
+            Rv = torch.stack([x, y, z])
+            pv_ = pc @ Rv.T
+            uu = (f * pv_[:, 0] / pv_[:, 2] + S_ / 2).long().clamp(0, S_ - 1)
+            vv = (f * pv_[:, 1] / pv_[:, 2] + S_ / 2).long().clamp(0, S_ - 1)
+            fm = torch.zeros(S_ * S_, device=dev); fm[vv * S_ + uu] = 1
+            dil = max(3, int(S_ / 48) * 2 + 1)
+            fm = torch.nn.functional.max_pool2d(fm.view(1, 1, S_, S_), dil, 1, dil // 2)[0] > 0
+            masked.append(torch.where(fm, cp, torch.full_like(cp, 0.5)))
             if g not in sheet_crop:
-                sheet_crop[g] = (ctx[-1], msk[-1])
+                sheet_crop[g] = [(c.permute(1, 2, 0).clamp(0, 1) * 255).byte().cpu().numpy() for c in (fish[-1], persp[-1], masked[-1])]
         t = time.time()
-        for name, batch in (("context", ctx), ("masked", msk)):
-            x = torch.from_numpy(np.stack(batch)).to(dev).permute(0, 3, 1, 2).float() / 255
+        out = {}
+        for name, batch in (("fisheye", fish), ("persp", persp), ("masked", masked)):
             with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
-                sm, pf = m(x)["siglip2"]
-            sm = torch.nn.functional.normalize(sm.float(), dim=-1)
-            for (g, _, _), f_ in zip(items, sm):
+                sm, _ = m(torch.stack(batch))["siglip2"]
+            out[name] = torch.nn.functional.normalize(sm.float(), dim=-1)
+        out["combined"] = torch.nn.functional.normalize(out["persp"] + out["masked"], dim=-1)
+        for name in variants:
+            for (g, _, _), f_ in zip(items, out[name]):
                 feats[name][g] = feats[name].get(g, 0) + f_
-            if name == "masked":      # patch tokens inside the object footprint of the masked crop
-                pf = torch.nn.functional.normalize(pf.float().mean(1), dim=-1)
-                for (g, _, _), f_ in zip(items, pf):
-                    feats["patch"][g] = feats["patch"].get(g, 0) + f_
         torch.cuda.synchronize(); t_net += time.time() - t
-        n_crops += 2 * len(items)
+        n_crops += 3 * len(items)
     print(f"pass 2: {n_crops} crops, {1000 * t_net / n_crops:.1f} ms per crop, GPU {torch.cuda.max_memory_allocated() / 2**20:.0f} MiB", flush=True)
+    # geometry group per object from the texel normals (world z up)
+    GROUND = ["floor", "pavement", "road", "grass", "cobblestone ground", "curb", "stairs", "flower bed"]
+    CEIL = ["ceiling", "roof"]
+    VERT = ["wall", "building facade", "window", "door", "glass door", "gate", "fence", "sign", "railing"]
+    groups = {"up": GROUND, "down": CEIL, "vertical": VERT,
+              "other": [c for c in classes if c not in GROUND + CEIL] + ["stairs", "flower bed"]}
+    groups = {k: [c for c in dict.fromkeys(v) if c in classes] for k, v in groups.items()}
+    nrm_c = nrm_t
+    geo = {}
+    for g in best:
+        nn_ = nrm_c[lab_t == g]
+        mn = nn_.mean(0)
+        Rl, nz = float(mn.norm()), float(mn[2] / mn.norm().clamp(min=1e-6))
+        geo[g] = ("up" if nz > 0.8 else "down" if nz < -0.8 else "vertical" if abs(nz) < 0.35 else "other") if Rl > 0.75 else "other"
+        geo[g] = (geo[g], round(Rl, 3), round(nz, 3))
     ids, counts = np.unique(label[label > 0], return_counts=True)
     tex = dict(zip(ids.tolist(), counts.tolist()))
     res = {}
+    np.savez(f"{a.out}/features.npz", **{f"{n}_ids": np.array(list(feats[n])) for n in variants},
+             **{n: torch.stack([torch.nn.functional.normalize(v, dim=0) for v in feats[n].values()]).cpu().numpy() for n in variants})
     for name, fd in feats.items():
         for g, f_ in fd.items():
-            s = torch.nn.functional.normalize(f_, dim=0) @ temb.T
-            tv, ti = torch.topk(s, 3)
-            res.setdefault(g, dict(texels=tex.get(g, 0)))[name] = [[classes[i], round(v, 4)] for i, v in zip(ti.tolist(), tv.tolist())]
-    json.dump(dict(classes=classes, objects=res), open(f"{a.out}/objects.json", "w"), indent=1)
-    for name in feats:
-        import collections
-        print(name, dict(collections.Counter(d[name][0][0] for d in res.values() if name in d).most_common(14)))
+            s_ = torch.nn.functional.normalize(f_, dim=0) @ temb.T
+            tv, ti = torch.topk(s_, 3)
+            d = res.setdefault(g, dict(texels=tex.get(g, 0), geometry=geo[g]))
+            d[name] = [[classes[i], round(v, 4)] for i, v in zip(ti.tolist(), tv.tolist())]
+            allowed = torch.tensor([classes.index(c) for c in groups[geo[g][0]]], device=dev)
+            j = allowed[torch.argmax(s_[allowed])]
+            d[name + "+geo"] = [classes[int(j)], round(float(s_[j]), 4)]
+    json.dump(dict(classes=classes, groups=groups, objects=res), open(f"{a.out}/objects.json", "w"), indent=1)
+    import collections
+    for name in variants:
+        print(name, dict(collections.Counter(d[name][0][0] for d in res.values()).most_common(12)))
+    if a.gt:
+        gt = {int(k): v for k, v in json.load(open(a.gt)).items()}
+        for name in variants:
+            for suf, pick in (("", lambda d: d[name][0][0]), ("+geo", lambda d: d[name + "+geo"][0])):
+                ok = [g for g in gt if g in res and pick(res[g]) in gt[g]]
+                print(f"accuracy {name + suf:14s} {len(ok)}/{len(gt)}")
     # contact sheet
-    order = sorted(res, key=lambda g: -res[g]["texels"])[:a.sheet]
+    order = sorted(res, key=lambda g: -res[g]["texels"])[a.sheet_offset:a.sheet_offset + a.sheet]
     tiles = []
     for g in order:
-        c, mc = sheet_crop[g]
-        tile = np.hstack([c, mc])
+        tile = np.hstack(sheet_crop[g])
         bar = np.full((70, tile.shape[1], 3), 255, np.uint8)
         d = res[g]
-        cv2.putText(bar, f"#{g} ctx: {d['context'][0][0]} / {d['context'][1][0]}", (6, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 2)
-        cv2.putText(bar, f"masked: {d['masked'][0][0]} / {d['masked'][1][0]}", (6, 44), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 120), 2)
-        cv2.putText(bar, f"patch: {d['patch'][0][0]}", (6, 64), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (120, 0, 0), 2)
+        cv2.putText(bar, f"#{g} [{d['geometry'][0]}] fisheye: {d['fisheye'][0][0]}  persp: {d['persp'][0][0]}", (6, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 2)
+        cv2.putText(bar, f"masked: {d['masked'][0][0]}  combined: {d['combined'][0][0]}", (6, 44), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 120), 2)
+        cv2.putText(bar, f"combined+geo: {d['combined+geo'][0]}", (6, 64), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (120, 0, 0), 2)
         tiles.append(np.vstack([tile, bar]))
-    cols = 4
+    cols = 3
     while len(tiles) % cols:
         tiles.append(np.full_like(tiles[0], 255))
     sheet = np.vstack([np.hstack(tiles[i:i + cols]) for i in range(0, len(tiles), cols)])

@@ -548,12 +548,30 @@ on the 143 objects of §3.11. Note: RADIO itself gives features only; nvblox's i
 | summary token of the 3 best crops per object, with context (`radio_crops.py`) | 8.6 ms per 384 px crop | ~12/18 right (ceilings, floors, glass doors, door, façades); wrong where the crop is dominated by something else (ground → whole fisheye image, façade behind a bicycle) |
 | same, crop masked to the object | 8.6 ms per crop | ~10/18; trees and occluded façade right, floor / ceiling confused without context |
 
-Conclusions: only crops + summary token are usable, and at ~2/3 correct only as a hint with a
-confidence, not as a reliable class. Real-time cost is fine (a top-K of views per object, a few
-crops per keyframe). Likely improvements, not tested: undistorted (perspective) crops instead of
-fisheye crops, combining the context and masked features, a larger model (C-RADIOv3-L/H,
-C-RADIOv4), and "stuff" classes (ground, wall, ceiling) from geometry (plane normal and height)
-instead of text.
+Follow-up (`radio_crops.py`, same objects): undistorted crops (a virtual pinhole camera aimed at the
+object, resampled from the double-sphere image), context and masked features combined, and the
+class set restricted by geometry (area-weighted texel normals of the whole object: planar and
+facing up -> ground classes, facing down -> ceiling / roof, vertical -> wall, façade, window,
+door, …, otherwise the remaining classes). Accuracy on the 18 judgeable objects of the first set
+(picked after seeing the first results, so optimistic):
+
+| Variant | text only | + geometry |
+|---|---|---|
+| fisheye crop with context | 12/18 | 15/18 |
+| perspective crop with context | 10/18 | 13/18 |
+| perspective crop, masked | 13/18 | 17/18 |
+| perspective, context + masked | 11/18 | 15/18 |
+
+On the next 24 objects by size (not used for any choice), context + masked + geometry: ~21/24
+plausible (trees 4/5, windows 4/4, walls, plinths, ceilings, ground); misses: two louvred doors
+(wall, window), branches against the sky (sky).
+
+Conclusions: geometry decides the "stuff" classes (ground, wall, ceiling) almost for free; text
+then only has to separate the classes within a group (window / door / wall, tree / bush), which
+works for windows and trees, less for doors. Undistortion alone does not raise accuracy but makes
+the masked crop usable. Cost: 22 ms per keyframe for view selection, ~8 ms per 384 px crop (three
+crops per view here), ~1 GB GPU. Good enough as a class per object with a confidence; open: a
+larger model, the margin as confidence, re-classifying when an object's views improve.
 
 ## 4. Implementation order
 
