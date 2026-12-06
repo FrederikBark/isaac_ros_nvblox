@@ -1,0 +1,269 @@
+"""Online SAM labelling of the texels of a textured export: one image encoding per keyframe, box prompts
+for the known objects, automatic point prompts only where no known object covers the image.
+
+online_labels.py <export_dir> <keyframe_dir> <out_dir> [--discover_every 1] [--grid 32] ...
+
+Per keyframe, in recording order, with all state on the GPU (as a live node would run it):
+ 1. encode the image once (SAM2.1-small, half resolution)
+ 2. visible texels (label_bake.visible)
+ 3. prompts: every object that already has votes and >= --min_prompt texels visible gets a box
+    (2 / 98 % quantiles of its projected texels) and one interior point; SAM's mask is accepted if
+    it is confident and agrees with the object's footprint (recall, little overlap with other objects)
+ 4. discovery (every --discover_every keyframes): a point grid restricted to image areas that no
+    accepted mask covers and where texels are visible; multimask output filtered as SAM2's automatic
+    generator does (predicted IoU, stability, NMS), but entirely on the GPU without RLE / hole filling
+ 5. voting: prompt masks vote for their object directly, discovered masks are associated by IoU
+    (label_bake.associate); same two-candidate voting and final labels as label_bake.py
+
+Output as label_bake.py (chunks/<name>_label.png, blended JPGs, texel_label.npy) plus timings.
+"""
+import argparse, os, sys, time
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
+import label_bake as LB                               # noqa: E402
+from nvblox_textured_mesh import pipeline as P       # noqa: E402
+
+IGNORE = LB.IGNORE
+
+
+def group_quantiles(o, x, n_groups, starts, cnt, qs):
+    """Per group quantiles of x (o = group index 0..n_groups-1)."""
+    import torch
+    key = o * (int(x.max()) + 1) + x
+    sx = x[torch.argsort(key)]
+    return [sx[starts + (q * (cnt - 1)).long()] for q in qs]
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("export"); ap.add_argument("keyframes"); ap.add_argument("out")
+    ap.add_argument("--scale", type=float, default=0.5)
+    ap.add_argument("--discover_every", type=int, default=1, help="discovery on every n-th keyframe (0 = only while no objects)")
+    ap.add_argument("--grid", type=int, default=32, help="discovery point grid per side (full image)")
+    ap.add_argument("--min_uncovered", type=float, default=0.02, help="skip discovery below this share of uncovered pixels")
+    ap.add_argument("--min_prompt", type=int, default=200, help="visible texels of an object for a box prompt")
+    ap.add_argument("--max_prompts", type=int, default=64)
+    ap.add_argument("--prompt_score", type=float, default=0.6)
+    ap.add_argument("--prompt_recall", type=float, default=0.5)
+    ap.add_argument("--prompt_other", type=float, default=0.3, help="max share of the mask on other objects")
+    ap.add_argument("--max_overlap", type=float, default=0.2, help="discovered masks: max share on prompt masks")
+    ap.add_argument("--erode", type=int, default=3)
+    ap.add_argument("--iou", type=float, default=0.3)
+    ap.add_argument("--max_dist", type=float, default=25.0)
+    ap.add_argument("--max_angle", type=float, default=85.0)
+    ap.add_argument("--min_texels", type=int, default=300)
+    ap.add_argument("--min_object", type=int, default=300)
+    ap.add_argument("--gpu_gb", type=float, default=3.0)
+    ap.add_argument("--limit", type=int, default=0, help="stop after this many keyframes (timing)")
+    ap.add_argument("--debug_every", type=int, default=0, help="write an overlay image every n keyframes")
+    a = ap.parse_args()
+    import cv2, torch
+    from torchvision.ops.boxes import batched_nms
+    from sam2.build_sam import build_sam2
+    from sam2.sam2_image_predictor import SAM2ImagePredictor
+    from sam2.utils.amg import calculate_stability_score, batched_mask_to_box
+    dev = "cuda"
+    torch.cuda.set_per_process_memory_fraction(min(1.0, a.gpu_gb * 2**30 / torch.cuda.get_device_properties(0).total_memory))
+    pred = SAM2ImagePredictor(build_sam2(
+        "configs/sam2.1/sam2.1_hiera_s.yaml",
+        os.path.expanduser("~/ISAAC_ROS_WS/venvs/sam/weights/sam2.1_hiera_small.pt"), device=dev))
+    t0 = time.time()
+    idx, pos, nrm, chunks = LB.texels(a.export)
+    print(f"{len(pos)} texels in {len(chunks)} chunks ({time.time() - t0:.1f} s)", flush=True)
+    pos_t = torch.from_numpy(pos).to(dev); nrm_t = torch.from_numpy(nrm).to(dev)
+    del pos, nrm
+    n = len(pos_t)
+    id1 = torch.zeros(n, dtype=torch.int32, device=dev); w1 = torch.zeros(n, device=dev)
+    id2 = torch.zeros(n, dtype=torch.int32, device=dev); w2 = torch.zeros(n, device=dev)
+    next_id = 1
+    cos_max = float(np.cos(np.radians(a.max_angle)))
+    src = P.KeyframeSource(a.keyframes)
+    rows = src.rows[:a.limit] if a.limit else src.rows
+    T = dict(load=0.0, encode=0.0, visibility=0.0, prompts=0.0, discovery=0.0, vote=0.0)
+    stats = dict(keyframes=0, matched=0, created=0, dropped=0, prompts=0, accepted=0,
+                 discovery_runs=0, discovery_points=0, discovered=0)
+    mask_cache = {}
+    if a.debug_every:
+        os.makedirs(f"{a.out}/debug", exist_ok=True)
+
+    def sync():
+        torch.cuda.synchronize()
+        return time.time()
+
+    for r in rows:
+        t = time.time()
+        img = cv2.imread(f"{a.keyframes}/{r['image_file']}")
+        img = cv2.cvtColor(cv2.resize(img, None, fx=a.scale, fy=a.scale, interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2RGB)
+        H, W = img.shape[:2]
+        cam = P.kf_camera(r, W / int(r["width"]))
+        mname = r.get("mask_file") or ""
+        valid = mask_cache.get(mname)
+        if valid is None:
+            m = src.mask(r)
+            valid = torch.ones((H, W), dtype=torch.bool, device=dev) if m is None else torch.from_numpy(
+                cv2.resize(m, (W, H), interpolation=cv2.INTER_NEAREST) > 0).to(dev)
+            if len(mask_cache) < 32:
+                mask_cache[mname] = valid
+        t1 = time.time(); T["load"] += t1 - t
+        with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
+            pred.set_image(img)
+        t2 = sync(); T["encode"] += t2 - t1
+        vis, pix = LB.visible(pos_t, nrm_t, r, cam, W, H, valid, a.max_dist, cos_max)
+        pv = pix[vis]
+        obj = torch.where((w1[vis] >= 1) & (w1[vis] > w2[vis]), id1[vis], 0).long()
+        t3 = sync(); T["visibility"] += t3 - t2
+
+        # --- 3. box prompts for known objects
+        li = torch.zeros(H * W, dtype=torch.int32, device=dev)     # slot per pixel; slot -> object in slot_obj
+        slot_obj = [0]
+        dbg_boxes = []
+        sel = obj > 0
+        if sel.any():
+            o_all = obj[sel]
+            uu, vv = pv[sel] % W, pv[sel] // W
+            ids, inv, cnt = torch.unique(o_all, return_inverse=True, return_counts=True)
+            starts = torch.cumsum(cnt, 0) - cnt
+            x0, x1, xm = group_quantiles(inv, uu, len(ids), starts, cnt, (0.02, 0.98, 0.5))
+            y0, y1, ym = group_quantiles(inv, vv, len(ids), starts, cnt, (0.02, 0.98, 0.5))
+            # interior point: the object's texel closest to its median position
+            d = (uu - xm[inv]) ** 2 + (vv - ym[inv]) ** 2
+            dmin = torch.full((len(ids),), 2**62, dtype=torch.long, device=dev).scatter_reduce(0, inv, d, "amin")
+            ar = torch.arange(len(inv), device=dev)
+            best = torch.full((len(ids),), len(inv), dtype=torch.long, device=dev).scatter_reduce(
+                0, inv, torch.where(d == dmin[inv], ar, len(inv)), "amin")
+            ok = (cnt >= a.min_prompt) & (x1 - x0 >= 8) & (y1 - y0 >= 8)
+            cand = torch.nonzero(ok).squeeze(1)
+            cand = cand[torch.argsort(cnt[cand], descending=True)][:a.max_prompts]
+            if len(cand):
+                boxes = torch.stack([x0, y0, x1 + 1, y1 + 1], 1)[cand].float()
+                pts = torch.stack([uu[best[cand]], vv[best[cand]]], 1).float()[:, None, :] + 0.5
+                oids = ids[cand]
+                accepted = []
+                for b in range(0, len(cand), 32):
+                    sl = slice(b, b + 32)
+                    with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
+                        _, coords, labels, box = pred._prep_prompts(pts[sl], torch.ones(pts[sl].shape[:2], dtype=torch.int, device=dev),
+                                                                    boxes[sl], None, normalize_coords=True)
+                        masks, score, _ = pred._predict(coords, labels, box, multimask_output=False)
+                    mk = masks[:, 0].reshape(len(oids[sl]), -1) & valid.view(1, -1)
+                    in_m = mk[:, pv[sel]]                                   # B x visible object texels
+                    own = o_all[None, :] == oids[sl, None]
+                    recall = (in_m & own).sum(1).float() / cnt[cand[sl]].float()
+                    other = (in_m & ~own).sum(1).float() / in_m.sum(1).clamp(min=1).float()
+                    acc = (score[:, 0].float() >= a.prompt_score) & (recall >= a.prompt_recall) & (other <= a.prompt_other)
+                    stats["prompts"] += len(oids[sl])
+                    for j in torch.nonzero(acc).squeeze(1).tolist():
+                        accepted.append((int(mk[j].sum()), mk[j], int(oids[sl][j])))
+                    dbg_boxes += [(boxes[sl][j].tolist(), int(oids[sl][j]), bool(acc[j])) for j in range(len(oids[sl]))]
+                for area, m_, o_ in sorted(accepted, key=lambda x: -x[0]):      # small masks over large ones
+                    slot_obj.append(o_)
+                    li[m_] = len(slot_obj) - 1
+                stats["accepted"] += len(accepted)
+        n_prompt_slots = len(slot_obj)
+        t4 = sync(); T["prompts"] += t4 - t3
+
+        # --- 4. discovery on uncovered image areas
+        disc = (next_id == 1) or (a.discover_every > 0 and stats["keyframes"] % a.discover_every == 0)
+        if disc:
+            seen = torch.zeros(H * W, dtype=torch.float32, device=dev)
+            seen[pv] = 1
+            seen = torch.nn.functional.max_pool2d(seen.view(1, 1, H, W), 5, stride=1, padding=2).view(-1) > 0
+            covered = torch.nn.functional.max_pool2d((li > 0).float().view(1, 1, H, W), 9, stride=1, padding=4).view(-1) > 0
+            free = seen & ~covered & valid.view(-1)
+            if free.float().mean() >= a.min_uncovered:
+                gx = ((torch.arange(a.grid, device=dev) + 0.5) / a.grid)
+                gy, gx = torch.meshgrid(gx * H, gx * W, indexing="ij")
+                gpts = torch.stack([gx.reshape(-1), gy.reshape(-1)], 1)
+                gpts = gpts[free[gpts[:, 1].long() * W + gpts[:, 0].long()]]
+                stats["discovery_runs"] += 1; stats["discovery_points"] += len(gpts)
+                keep_m, keep_s, keep_b = [], [], []
+                for b in range(0, len(gpts), 64):
+                    p_ = gpts[b:b + 64, None, :]
+                    with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
+                        _, coords, labels, _ = pred._prep_prompts(p_, torch.ones(p_.shape[:2], dtype=torch.int, device=dev),
+                                                                  None, None, normalize_coords=True)
+                        logits, ious, _ = pred._predict(coords, labels, None, multimask_output=True, return_logits=True)
+                    logits, ious = logits.flatten(0, 1), ious.flatten(0, 1).float()
+                    k_ = ious > 0.8
+                    logits, ious = logits[k_], ious[k_]
+                    if not len(ious):
+                        continue
+                    stab = calculate_stability_score(logits, 0.0, 1.0)
+                    k_ = stab >= 0.9
+                    if not k_.any():
+                        continue
+                    mk = (logits[k_] > 0).reshape(int(k_.sum()), -1) & valid.view(1, -1)
+                    ious = ious[k_]
+                    area = mk.sum(1)
+                    k_ = (area >= 200) & ((mk & covered.view(1, -1)).sum(1).float() <= a.max_overlap * area.float())
+                    mk, ious = mk[k_], ious[k_]
+                    if not len(ious):
+                        continue
+                    keep_m.append(mk); keep_s.append(ious); keep_b.append(batched_mask_to_box(mk.view(-1, H, W)))
+                    # NMS on everything so far keeps the memory bounded
+                    M, Sc, B = torch.cat(keep_m), torch.cat(keep_s), torch.cat(keep_b)
+                    k_ = batched_nms(B.float(), Sc, torch.zeros_like(Sc), 0.7)
+                    keep_m, keep_s, keep_b = [M[k_]], [Sc[k_]], [B[k_]]
+                if keep_m:
+                    M = keep_m[0]
+                    stats["discovered"] += len(M)
+                    for j in torch.argsort(M.sum(1), descending=True).tolist():
+                        slot_obj.append(-1)                  # object decided by association
+                        li[M[j] & (li == 0)] = len(slot_obj) - 1
+        t5 = sync(); T["discovery"] += t5 - t4
+
+        # --- 5. votes
+        if a.erode > 0:
+            lf = li.float().view(1, 1, H, W)
+            k = 2 * a.erode + 1
+            edge = (torch.nn.functional.max_pool2d(lf, k, 1, a.erode) != -torch.nn.functional.max_pool2d(-lf, k, 1, a.erode)).view(-1)
+        else:
+            edge = torch.zeros(H * W, dtype=torch.bool, device=dev)
+        l = li[pv].long()
+        keep = ~edge[pv]                      # as label_bake: texels at label edges do not count at all
+        vv_, l = vis[keep], l[keep]
+        if (l > 0).any():
+            lut = torch.tensor(slot_obj, dtype=torch.int32, device=dev)
+            g_of = lut[l]
+            d_sel = g_of < 0
+            if d_sel.any():
+                # discovered masks: IoU association against the objects of all visible texels
+                cur = torch.where(w1[vv_] >= 1, id1[vv_], 0).long()
+                l_d = torch.where(d_sel, l - n_prompt_slots + 1, 0)
+                g_d, next_id = LB.associate(l_d, cur, next_id, a.iou, a.min_texels, stats)
+                g_of = torch.where(d_sel, g_d, g_of)
+            mm = g_of > 0
+            LB.vote(id1, w1, id2, w2, vv_[mm], g_of[mm])
+        t6 = sync(); T["vote"] += t6 - t5
+        stats["keyframes"] += 1
+        k = stats["keyframes"]
+        if a.debug_every and k % a.debug_every == 0:
+            import colorsys
+            lab = li.view(H, W).cpu().numpy()
+            over = img.copy()
+            for s_ in np.unique(lab[lab > 0]):
+                o_ = slot_obj[s_]
+                col = np.array(colorsys.hsv_to_rgb((o_ * 0.618034) % 1.0, 0.75, 0.95)) * 255 if o_ > 0 else np.array([255, 255, 255])
+                m_ = lab == s_
+                over[m_] = (0.45 * over[m_] + 0.55 * col).astype(np.uint8)
+            for bx, o_, ok_ in dbg_boxes:
+                cv2.rectangle(over, (int(bx[0]), int(bx[1])), (int(bx[2]), int(bx[3])), (0, 255, 0) if ok_ else (255, 0, 0), 2)
+            cv2.imwrite(f"{a.out}/debug/{r['id']}.jpg", cv2.cvtColor(np.hstack([img, over]), cv2.COLOR_RGB2BGR))
+        if k % 25 == 0:
+            print(f"{k} keyframes, {next_id - 1} objects, ms per keyframe: " +
+                  ", ".join(f"{q} {1000 * s / k:.0f}" for q, s in T.items()) +
+                  f" (total {1000 * sum(T.values()) / k:.0f}), GPU {torch.cuda.max_memory_allocated() / 2**20:.0f} MiB, {stats}", flush=True)
+    label = LB.final_labels(id1, w1, w2, a.min_object)
+    k = max(stats["keyframes"], 1)
+    final = np.unique(label[label > 0])
+    print(f"done: {stats}; {len(final)} objects with >= {a.min_object} texels; labelled texels {np.mean(label > 0):.2f}; "
+          "ms per keyframe: " + ", ".join(f"{q} {1000 * s / k:.0f}" for q, s in T.items()) +
+          f" (total {1000 * sum(T.values()) / k:.0f}); GPU peak {torch.cuda.max_memory_allocated() / 2**20:.0f} MiB", flush=True)
+    LB.write_labels(label, chunks, a.export, a.out)
+
+
+if __name__ == "__main__":
+    main()

@@ -506,6 +506,34 @@ every n-th keyframe, or with points only in image regions no known object covers
 (~3 GB) must not run at the same time, or must pause SAM. Still to test: discovery on uncovered
 regions only, and GPU contention with nvblox.
 
+### 3.11 Online prototype: box prompts + discovery on uncovered areas (2026-12-06)
+
+`prototypes/sam/online_labels.py` implements the design above, streaming over the 290 keyframes
+with all state on the GPU. Per keyframe: encode once; box + interior point prompt for every object
+with votes and >= 200 visible texels (2/98 % quantiles of its projected texels), mask accepted if
+SAM's score >= 0.6, >= 50 % of the object's texels inside and <= 30 % of the mask on other
+objects; discovery with the 32×32 grid restricted to pixels no accepted mask covers, filtered like
+SAM2's automatic generator (predicted IoU 0.8, stability 0.9, NMS 0.7) but on the GPU without RLE
+encoding or hole filling; prompt masks vote for their object directly, discovered masks are
+associated by IoU.
+
+| Variant | ms per keyframe (without image loading) | Objects | Labelled | GPU (torch peak) |
+|---|---|---|---|---|
+| automatic 32×32 (reference, §3.10) | 2500 | 155 | 49 % | |
+| online, discovery every keyframe | 258 (encode 72, visibility 14, prompts 34, discovery 134, vote 4) | 143 | 48 % | 2.5 GB |
+| online, discovery every 2nd keyframe | 168 | 124 | 46 % | 2.5 GB |
+| online, discovery every 4th keyframe | 134 | 107 | 44 % | 2.5 GB |
+
+About 20 accepted prompts per keyframe (52 % of the prompts). Close-ups: windows, trees, ground
+and façade base as in the automatic reference. Differences: walls are labelled in patches (the
+prompt for a wall patch grows into the wall) and a door frame merged with the wall in the
+every-4th variant; a large doorway region fragments. Discovery every keyframe keeps the reference
+quality at ~4 keyframes/s; this fits the ~1.2 keyframes/s of tunnel_loop with margin.
+
+Still open: GPU contention with nvblox running (not measured; nvblox ~3.3 GB + 2.5 GB stays
+below 7 GB, but not together with the export bake), large surfaces ("stuff") better taken from
+plane segmentation than from SAM prompts, TensorRT for the encoder.
+
 ## 4. Implementation order
 
 1. **`InstanceLayer` + integrator, no association** (3.1). Feed ground-truth instance images with

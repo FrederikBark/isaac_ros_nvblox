@@ -14,6 +14,8 @@ and the tunnel_loop results (`~/bags/tunnel_loop/results`: `kf_coarse15/` keyfra
 | `sam_try.py`, `sam_keyframes.py`, `run_sam_all.sh` | SAM2.1-small automatic masks per keyframe -> 16-bit label images (~2.5 s per keyframe) |
 | `label_mesh.py` | visibility per keyframe (fisheye z-buffer), mask votes -> persistent object IDs per vertex (IoU association, 2-candidate voting) |
 | `superpoints.py`, `planes.py`, `things.py` | geometric superpoints, planar "stuff" segments, thing proposals / base segments |
+| `label_bake.py`, `compare_texel_vertex.py` | SAM label images -> object IDs per texel of a textured export (GPU, streaming); close-ups vs vertex labels (§3.10) |
+| `online_labels.py` | online variant: one encoding per keyframe, box prompts for known objects, point-grid discovery only on uncovered areas (~0.26 s per keyframe, §3.11) |
 | `box_prompt.py`, `box_aggregate.py`, `run_box_all.sh` | box projection: 3D objects -> box + point prompts per keyframe -> SAM2 -> votes (~1.4 s per keyframe) |
 | `compare_variants.py`, `render_progress.py` | boundary metrics, close-ups, accumulation renderings |
 | `raster_meshes.py` | software z-buffer renderer used by the scripts above |

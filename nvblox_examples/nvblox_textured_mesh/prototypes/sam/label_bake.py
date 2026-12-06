@@ -35,6 +35,120 @@ def texels(export):
     return idx, np.concatenate(pos), np.concatenate(nrm), chunks
 
 
+def visible(pos_t, nrm_t, r, cam, W, H, valid, max_dist, cos_max):
+    """Texels visible in keyframe r: in view, range, angle, robot mask, splatted texel depth.
+    Returns (indices of the visible texels, pixel index y * W + x of every texel)."""
+    import torch
+    dev = pos_t.device
+    R, tr = P.kf_pose(r)
+    Rt = torch.from_numpy(R.astype(np.float32)).to(dev); tt = torch.from_numpy(tr.astype(np.float32)).to(dev)
+    u, v, ok, rng = P.project(cam, (pos_t - tt) @ Rt, xp=torch)
+    ok &= (u >= 0) & (u < W - 1) & (v >= 0) & (v < H - 1) & (rng > 0.2)
+    zb = torch.full((H * W + 1,), float("inf"), device=dev)
+    pix = (v.long().clamp(0, H - 1) * W + u.long().clamp(0, W - 1))
+    zb.scatter_reduce_(0, torch.where(ok, pix, H * W), rng, reduce="amin")
+    zb = zb[:-1].view(1, 1, H, W)
+    filled = -torch.nn.functional.max_pool2d(-zb, 5, stride=1, padding=2)
+    zb = torch.where(torch.isinf(zb), filled, zb).view(-1)
+    cosang = (nrm_t * (tt - pos_t)).sum(1) / rng.clamp(min=1e-6)
+    ok &= (rng < max_dist) & (cosang >= cos_max)
+    tol = 0.05 + 0.01 * rng + 1.5 * rng / cam["fx"] / cosang.clamp(min=0.25)
+    ok &= rng <= zb[pix] + tol
+    if valid is not None:
+        ok &= valid.view(-1)[pix]
+    return torch.nonzero(ok).squeeze(1), pix
+
+
+def associate(l, cur, next_id, iou_min, min_texels, stats):
+    """Greedy IoU matching of the mask labels l (0 = no mask) of the visible texels of one keyframe
+    against their current object IDs cur (0 = none); unmatched masks with >= min_texels texels become
+    new objects. Returns (object ID per texel, 0 = no mask or dropped mask; next free ID)."""
+    import torch
+    g_vis = torch.bincount(cur, minlength=next_id)
+    l_size = torch.bincount(l)
+    l_size[0] = 0
+    sel = l > 0
+    l, cur = l[sel], cur[sel]
+    key = l * (next_id + 1) + cur
+    uk, cnt = torch.unique(key, return_counts=True)
+    ls, gs = uk // (next_id + 1), uk % (next_id + 1)
+    m = gs > 0
+    ls, gs, cnt = ls[m], gs[m], cnt[m]
+    iou = cnt.float() / (l_size[ls] + g_vis[gs] - cnt).float()
+    order = torch.argsort(iou, descending=True)
+    iou_c, ls_c, gs_c = iou[order].cpu().numpy(), ls[order].cpu().numpy(), gs[order].cpu().numpy()
+    l_size_c = l_size.cpu().numpy()
+    l2g, used = {}, set()
+    for i_, l_, g_ in zip(iou_c, ls_c, gs_c):
+        if i_ < iou_min:
+            break
+        if l_ in l2g or g_ in used:
+            continue
+        l2g[l_] = g_; used.add(g_); stats["matched"] += 1
+    for l_ in np.nonzero(l_size_c)[0]:
+        if l_ in l2g:
+            continue
+        if l_size_c[l_] >= min_texels:
+            l2g[l_] = next_id; next_id += 1; stats["created"] += 1
+        else:
+            stats["dropped"] += 1
+    lut = np.zeros(len(l_size_c), np.int32)
+    for l_, g_ in l2g.items():
+        lut[l_] = g_
+    g = torch.zeros(len(sel), dtype=torch.int32, device=l.device)
+    g[sel] = torch.from_numpy(lut).to(l.device)[l]
+    return g, next_id
+
+
+def vote(id1, w1, id2, w2, vv, gg):
+    """Two-candidate voting of object gg on texel vv; every texel occurs at most once in vv."""
+    A = id1[vv] == gg
+    w1[vv[A]] += 1
+    B = ~A & (id2[vv] == gg)
+    w2[vv[B]] += 1
+    O = ~A & ~B
+    w2[vv[O]] -= 1
+    rep = O & (w2[vv] <= 0)
+    id2[vv[rep]] = gg[rep]; w2[vv[rep]] = 1
+    sw = w2[vv] > w1[vv]
+    s_v = vv[sw]
+    i1, i2, a1, a2 = id1[s_v].clone(), id2[s_v].clone(), w1[s_v].clone(), w2[s_v].clone()
+    id1[s_v], id2[s_v], w1[s_v], w2[s_v] = i2, i1, a2, a1
+
+
+def final_labels(id1, w1, w2, min_object):
+    """Object per texel: first candidate with >= 2 votes and ahead of the second; small objects dropped."""
+    import torch
+    label = torch.where((w1 >= 2) & (w1 > w2), id1, 0)
+    ids, counts = torch.unique(label[label > 0], return_counts=True)
+    label[torch.isin(label, ids[counts < min_object])] = 0
+    return label.cpu().numpy()
+
+
+def write_labels(label, chunks, export, out):
+    """Label per texel -> out/chunks/<name>_label.png (uint16, atlas layout), blended JPGs, linked npz."""
+    import cv2
+    os.makedirs(f"{out}/chunks", exist_ok=True)
+    shutil.copy(f"{export}/index.json", f"{out}/index.json")
+    pal = (np.array([colorsys.hsv_to_rgb((i * 0.618034) % 1.0, 0.75, 0.95) for i in range(int(label.max()) + 1)]) * 255)[:, ::-1]
+    o = 0
+    for c, pix in chunks:
+        W, H = c["texture"]
+        li = np.zeros(W * H, np.uint16)
+        li[pix] = label[o:o + len(pix)]; o += len(pix)
+        cv2.imwrite(f"{out}/chunks/{c['name']}_label.png", li.reshape(H, W))
+        tex = cv2.imread(f"{export}/chunks/{c['name']}.jpg").astype(np.float32).reshape(-1, 3)
+        gray = tex.mean(1, keepdims=True)
+        lab_px = li > 0
+        tex[lab_px] = 0.45 * gray[lab_px] + 0.55 * pal[li[lab_px]]
+        tex[~lab_px] = 0.5 * gray[~lab_px] + 0.5 * 200
+        cv2.imwrite(f"{out}/chunks/{c['name']}.jpg", tex.reshape(H, W, 3).astype(np.uint8))
+        dst = f"{out}/chunks/{c['name']}.npz"
+        if not os.path.exists(dst):
+            P.link_or_copy(f"{export}/chunks/{c['name']}.npz", dst)
+    np.save(f"{out}/texel_label.npy", label)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("export"); ap.add_argument("keyframes"); ap.add_argument("sam"); ap.add_argument("out")
@@ -90,77 +204,16 @@ def main():
                 mask_cache[mname] = valid
         lab_t = torch.from_numpy(lab.astype(np.int32)).to(dev)
         t1 = sync(); T["load"] += t1 - t
-        # visibility: in view, range, angle, robot mask, splatted depth of all texels
-        R, tr = P.kf_pose(r)
-        Rt = torch.from_numpy(R.astype(np.float32)).to(dev); tt = torch.from_numpy(tr.astype(np.float32)).to(dev)
-        u, v, ok, rng = P.project(cam, (pos_t - tt) @ Rt, xp=torch)
-        ok &= (u >= 0) & (u < W - 1) & (v >= 0) & (v < H - 1) & (rng > 0.2)
-        zb = torch.full((H * W + 1,), float("inf"), device=dev)
-        pix = (v.long().clamp(0, H - 1) * W + u.long().clamp(0, W - 1))
-        zb.scatter_reduce_(0, torch.where(ok, pix, H * W), rng, reduce="amin")
-        zb = zb[:-1].view(1, 1, H, W)
-        filled = -torch.nn.functional.max_pool2d(-zb, 5, stride=1, padding=2)
-        zb = torch.where(torch.isinf(zb), filled, zb).view(-1)
-        cosang = (nrm_t * (tt - pos_t)).sum(1) / rng.clamp(min=1e-6)
-        ok &= (rng < a.max_dist) & (cosang >= cos_max)
-        tol = 0.05 + 0.01 * rng + 1.5 * rng / cam["fx"] / cosang.clamp(min=0.25)
-        ok &= rng <= zb[pix] + tol
-        if valid is not None:
-            ok &= valid.view(-1)[pix]
-        vis = torch.nonzero(ok).squeeze(1)
+        vis, pix = visible(pos_t, nrm_t, r, cam, W, H, valid, a.max_dist, cos_max)
         l = lab_t.view(-1)[pix[vis]]
         keep = l != IGNORE
         vis, l = vis[keep], l[keep].long()
         t2 = sync(); T["visibility"] += t2 - t1
-        # association: IoU of every mask with the current objects on the visible texels
         cur = torch.where((w1[vis] >= 1.0), id1[vis], 0).long()
-        sel = l > 0
-        if sel.any():
-            g_vis = torch.bincount(cur, minlength=next_id)
-            l_size = torch.bincount(l[sel])
-            key = l[sel] * (next_id + 1) + cur[sel]
-            uk, cnt = torch.unique(key, return_counts=True)
-            ls, gs = uk // (next_id + 1), uk % (next_id + 1)
-            m = gs > 0
-            ls, gs, cnt = ls[m], gs[m], cnt[m]
-            iou = cnt.float() / (l_size[ls] + g_vis[gs] - cnt).float()
-            order = torch.argsort(iou, descending=True)
-            iou_c, ls_c, gs_c = iou[order].cpu().numpy(), ls[order].cpu().numpy(), gs[order].cpu().numpy()
-            l_size_c = l_size.cpu().numpy()
-            l2g, used = {}, set()
-            for i_, l_, g_ in zip(iou_c, ls_c, gs_c):
-                if i_ < a.iou:
-                    break
-                if l_ in l2g or g_ in used:
-                    continue
-                l2g[l_] = g_; used.add(g_); stats["matched"] += 1
-            for l_ in np.nonzero(l_size_c)[0]:
-                if l_ in l2g:
-                    continue
-                if l_size_c[l_] >= a.min_texels:
-                    l2g[l_] = next_id; next_id += 1; stats["created"] += 1
-                else:
-                    stats["dropped"] += 1
-            lut = np.zeros(len(l_size_c), np.int32)
-            for l_, g_ in l2g.items():
-                lut[l_] = g_
-            g_of = torch.from_numpy(lut).to(dev)[l[sel]]
-            vv = vis[sel]
+        if (l > 0).any():
+            g_of, next_id = associate(l, cur, next_id, a.iou, a.min_texels, stats)
             mm = g_of != 0
-            vv, gg = vv[mm], g_of[mm]
-            # two-candidate voting (each texel occurs once per keyframe)
-            A = id1[vv] == gg
-            w1[vv[A]] += 1
-            B = ~A & (id2[vv] == gg)
-            w2[vv[B]] += 1
-            O = ~A & ~B
-            w2[vv[O]] -= 1
-            rep = O & (w2[vv] <= 0)
-            id2[vv[rep]] = gg[rep]; w2[vv[rep]] = 1
-            sw = w2[vv] > w1[vv]
-            s_v = vv[sw]
-            i1, i2, a1, a2 = id1[s_v].clone(), id2[s_v].clone(), w1[s_v].clone(), w2[s_v].clone()
-            id1[s_v], id2[s_v], w1[s_v], w2[s_v] = i2, i1, a2, a1
+            vote(id1, w1, id2, w2, vis[mm], g_of[mm])
         t3 = sync(); T["associate"] += t3 - t2
         stats["keyframes"] += 1
         if stats["keyframes"] % 50 == 0:
@@ -168,35 +221,12 @@ def main():
             print(f"{k} keyframes, {next_id - 1} objects, ms per keyframe: " +
                   ", ".join(f"{q} {1000 * s / k:.1f}" for q, s in T.items()) +
                   f", GPU {torch.cuda.max_memory_allocated() / 2**20:.0f} MiB", flush=True)
-    label = torch.where((w1 >= 2) & (w1 > w2), id1, 0)
-    ids, counts = torch.unique(label[label > 0], return_counts=True)
-    small = ids[counts < a.min_object]
-    label[torch.isin(label, small)] = 0
-    label = label.cpu().numpy()
+    label = final_labels(id1, w1, w2, a.min_object)
     k = max(stats["keyframes"], 1)
     final = np.unique(label[label > 0])
     print(f"done: {stats}; {len(final)} objects with >= {a.min_object} texels; labelled texels "
           f"{np.mean(label > 0):.2f}; ms per keyframe: " + ", ".join(f"{q} {1000 * s / k:.1f}" for q, s in T.items()), flush=True)
-    # output: label images + blended textures in the atlas layout
-    os.makedirs(f"{a.out}/chunks", exist_ok=True)
-    shutil.copy(f"{a.export}/index.json", f"{a.out}/index.json")
-    pal = (np.array([colorsys.hsv_to_rgb((i * 0.618034) % 1.0, 0.75, 0.95) for i in range(int(label.max()) + 1)]) * 255)[:, ::-1]
-    o = 0
-    for c, pix in chunks:
-        W, H = c["texture"]
-        li = np.zeros(W * H, np.uint16)
-        li[pix] = label[o:o + len(pix)]; o += len(pix)
-        cv2.imwrite(f"{a.out}/chunks/{c['name']}_label.png", li.reshape(H, W))
-        tex = cv2.imread(f"{a.export}/chunks/{c['name']}.jpg").astype(np.float32).reshape(-1, 3)
-        gray = tex.mean(1, keepdims=True)
-        lab_px = li > 0
-        tex[lab_px] = 0.45 * gray[lab_px] + 0.55 * pal[li[lab_px]]
-        tex[~lab_px] = 0.5 * gray[~lab_px] + 0.5 * 200
-        cv2.imwrite(f"{a.out}/chunks/{c['name']}.jpg", tex.reshape(H, W, 3).astype(np.uint8))
-        dst = f"{a.out}/chunks/{c['name']}.npz"
-        if not os.path.exists(dst):
-            P.link_or_copy(f"{a.export}/chunks/{c['name']}.npz", dst)
-    np.save(f"{a.out}/texel_label.npy", label)
+    write_labels(label, chunks, a.export, a.out)
 
 
 if __name__ == "__main__":
