@@ -534,6 +534,27 @@ Still open: GPU contention with nvblox running (not measured; nvblox ~3.3 GB + 2
 below 7 GB, but not together with the export bake), large surfaces ("stuff") better taken from
 plane segmentation than from SAM prompts, TensorRT for the encoder.
 
+### 3.12 RADIO classes per object (2026-12-06)
+
+C-RADIOv3-B with the SigLIP2 adaptor (repo `NVlabs/RADIO`, SigLIP2-so400m text tower from Hugging
+Face, text embeddings computed once on the CPU and cached), 32 class names × 4 prompt templates,
+on the 143 objects of §3.11. Note: RADIO itself gives features only; nvblox's integration
+(`nvblox_torch` `FeatureLayer`) averages them per voxel, without objects or classes.
+
+| Variant | Cost | Result (24 largest objects, ~18 judgeable by eye) |
+|---|---|---|
+| per-patch zero-shot on whole keyframes | 25–46 ms per image (768–1024 px), 0.7 GB | noisy per patch; person, façades, signs right, trees / robot wrong |
+| patch tokens averaged per object over all keyframes (`radio_classes.py`) | 49 ms RADIO + 19 ms projection per keyframe | unusable: similarities 0.02–0.03, a few hub classes (roof, gate, car) win; centering does not help |
+| summary token of the 3 best crops per object, with context (`radio_crops.py`) | 8.6 ms per 384 px crop | ~12/18 right (ceilings, floors, glass doors, door, façades); wrong where the crop is dominated by something else (ground → whole fisheye image, façade behind a bicycle) |
+| same, crop masked to the object | 8.6 ms per crop | ~10/18; trees and occluded façade right, floor / ceiling confused without context |
+
+Conclusions: only crops + summary token are usable, and at ~2/3 correct only as a hint with a
+confidence, not as a reliable class. Real-time cost is fine (a top-K of views per object, a few
+crops per keyframe). Likely improvements, not tested: undistorted (perspective) crops instead of
+fisheye crops, combining the context and masked features, a larger model (C-RADIOv3-L/H,
+C-RADIOv4), and "stuff" classes (ground, wall, ceiling) from geometry (plane normal and height)
+instead of text.
+
 ## 4. Implementation order
 
 1. **`InstanceLayer` + integrator, no association** (3.1). Feed ground-truth instance images with
