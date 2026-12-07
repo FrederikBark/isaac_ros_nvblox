@@ -729,6 +729,15 @@ turns vertical window / door / sign objects above `--max_thing_m2` 15 into wall 
 the big window next to the tree is 8.1 m² with its frame). Open: a sign object grows over the wall
 beside it; distant windows stay in the facade; classes still come from fisheye crops of whole objects.
 
+Classes after refinement (`radio_crops.py` on the refined labels: 3 best views per final object,
+undistorted crops, combined + geometry; 29 ms per keyframe for the view selection, 558 crops at
+12 ms; then `final_classes.py` with the refinement's orientation / size rules): 61 of 62 objects
+classified from crops, plausible for ~38 of the 48 largest on the contact sheet (tunnel ceilings,
+pavement, windows, glass doors, trees as "bush", the sign; wrong: a pavement patch as "pole", a window
+as "door", a dark floor strip as "wall"). The map looks almost the same as with the online classes:
+the remaining visible errors are segments, not classes (the door object includes its frame and the
+wall beside it, 463 + 622 = 11.7 m²; the sign object covers wall next to it).
+
 ## 4. Implementation order
 
 1. **`InstanceLayer` + integrator, no association** (3.1). Feed ground-truth instance images with
