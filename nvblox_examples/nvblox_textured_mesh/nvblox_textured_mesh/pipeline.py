@@ -235,6 +235,14 @@ def gpu_step(name, budget_gb, fn, *args, **kw):
         if "out of memory" not in msg.lower() and "NVML" not in msg and "CUDACachingAllocator" not in msg:
             raise
         peak = torch.cuda.max_memory_allocated() / 2**30
+        try:
+            free = torch.cuda.mem_get_info()[0] / 2**30
+        except RuntimeError:
+            free = float("nan")
+        if free < budget_gb - torch.cuda.memory_reserved() / 2**30:
+            # less free on the device than left under the cap: the device (other processes) was the limit
+            raise RuntimeError(f"{name}: GPU device out of memory ({free:.2f} GB free on the device, this process "
+                               f"{peak:.2f} GB of its --gpu_gb {budget_gb}); other processes use the GPU") from None
         raise RuntimeError(f"{name}: GPU memory budget exceeded (--gpu_gb {budget_gb}, peak allocated {peak:.2f} GB "
                            f"before the failing allocation); raise --gpu_gb or free GPU memory") from None
 
