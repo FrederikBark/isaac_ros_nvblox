@@ -704,6 +704,31 @@ Visually equivalent on the four close-ups (window near the path tight and classi
 walls one surface, street ground separate); the tree next to the white wall ends up in the wall in
 both.
 
+### 3.17 View layout: coverage of the side facades; size prior for classes (2026-12-07)
+
+The door stayed unlabelled in the views because the views hardly saw it: median 4 views per door
+texel (fisheye: 20), and 26.9 % of the map was never seen in any view (fisheye: 18.1 %). Projecting
+the texels that the fisheye sees but no view does into the fisheye image (`coverage.py` in the
+scratchpad, not kept) showed the gap: the upper left / right edge of the image next to the robot body
+(the facades beside the robot), while the side views at pitch 40° mostly looked at the robot's masked
+side plates. Missed texel sightings per layout (every 5th keyframe, all views every keyframe):
+
+| layout (name:yaw:pitch) | missed sightings | texels never in a view |
+|---|---|---|
+| f:0:55, l/r:±60:40, u:0:0 (§3.15) | 21.1 % | 7.4 % |
+| f:0:55, l/r:±70:-10, u:0:0 | 5.5 % | 0.4 % |
+| f:0:55, l/r:±75:5, u:0:0 | 9.3 % | 0.9 % |
+| f:0:55, l/r:±60:40, u:0:0, ul/ur:±75:-15 | 3.5 % | 0.1 % |
+
+With `f:0:55:1:1,l:-70:-10:2:2,r:70:-10:2:2,u:0:0:3:2 --persp_min_valid 0.1` (the side views are
+partly outside the image circle; at 0.25 the right view was always skipped) the never-seen share is
+13.8 % (better than the fisheye), the door is seen in 14 views (median) and labelled. New problems:
+the door is one object with its frame and the wall beside it, classified "window" (glazed door);
+a facade with many windows became a 38 m² "window" (RADIO describes the whole crop). Refinement now
+turns vertical window / door / sign objects above `--max_thing_m2` 15 into wall (8 m² was too small:
+the big window next to the tree is 8.1 m² with its frame). Open: a sign object grows over the wall
+beside it; distant windows stay in the facade; classes still come from fisheye crops of whole objects.
+
 ## 4. Implementation order
 
 1. **`InstanceLayer` + integrator, no association** (3.1). Feed ground-truth instance images with

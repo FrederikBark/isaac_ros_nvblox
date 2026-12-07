@@ -49,6 +49,9 @@ def main():
     ap.add_argument("--covote_mixed", action="store_true", help="old co-vote rule: any classes, no normal check for strong co-votes")
     ap.add_argument("--max_orient", type=float, default=0.5, help="max difference of the up- / down-facing share of two objects to merge")
     ap.add_argument("--fill_orient", type=int, default=1, help="fill only into objects of matching orientation (0: off)")
+    ap.add_argument("--max_thing_m2", type=float, default=15.0, help="vertical window / door / sign objects larger than "
+                    "this become wall")
+    ap.add_argument("--cell_area", type=float, default=0.0004, help="m2 per texel (texel size of the export squared)")
     ap.add_argument("--split_mixed", type=float, default=0.2, help="split surface objects with at least this share of "
                     "both horizontal and vertical texels by orientation (0: off)")
     ap.add_argument("--min_support", type=float, default=0.35)
@@ -110,6 +113,10 @@ def main():
             elif c in ("wall", "building facade") + GROUND_C and sh["dn"][g] >= 0.6:
                 cls[g] = "ceiling"
             elif c in GROUND_C + ("ceiling", "roof") and sh["vt"][g] >= 0.6:
+                cls[g] = "wall"
+            elif c in ("window", "door", "glass door", "sign", "gate") and sh["vt"][g] >= 0.5 and \
+                    float(cnt0[g]) * a.cell_area > a.max_thing_m2:
+                # a facade with many windows looks like "window" to RADIO; no window / door is that large
                 cls[g] = "wall"
             if cls.get(g) != c:
                 fixed_cls[str(g)] = [c, cls[g]]
