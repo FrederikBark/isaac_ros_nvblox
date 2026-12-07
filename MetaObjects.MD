@@ -593,6 +593,44 @@ Class map: windows, walls, façade base, trees and ground as expected; a glazed 
 Budget with nvblox (~3.3 GB): 2.8 + 3.3 ≈ 6.1 GB, below 7 GB, but not together with the textured
 export's bake (~3 GB): the label loop has to pause during an export.
 
+### 3.14 Why texels stay unlabelled; refinement: merge, delete, fill, snap (2026-12-07)
+
+Breakdown of the 52 % unlabelled texels after the online loop (`state.npz`: votes, keyframes in
+which a texel was visible / inside a mask):
+
+| | share of all texels |
+|---|---|
+| never visible in a keyframe (range 25 m, angle 85°, occlusion, robot mask) | 18.1 % |
+| visible only 1–2 times | 6.1 % |
+| visible >= 3 times, never inside an accepted mask (mostly plain walls, ground) | 16.2 % |
+| inside masks, but the votes split over several IDs (fragmentation) | 11.4 % |
+| contested / object below 300 texels | 0.4 % |
+
+Blur at object borders: SAM includes door, frame and recess in one mask (the automatic masks do the
+same), and objects crept onto unlabelled neighbouring wall through the prompt loop (the box comes
+from the object's own texels; the acceptance test only saw overlap with *labelled* objects).
+`online_labels.py` now rejects prompt masks with > 25 % outside the object's footprint (+8 px)
+and clips the rest to it (1165 of ~6000 prompt masks rejected; visually small effect).
+
+`refine_objects.py` (GPU, 2 cm cells with mean color, normal and majority label, 26-neighbourhood):
+
+1. merge adjacent objects without a color edge at the contact (mean color difference < 0.06),
+   with surface continuity across the contact (local cell normals, |dot| > 0.9; whole-object mean
+   normals were useless: walls wrap around corners) and the same class family (wall / façade,
+   ground classes, ceiling / roof) or contested texels (second vote candidate);
+2. delete unstable objects (mean votes for the leader / keyframes in a mask < 0.35) and sky;
+3. fill unlabelled cells from neighbours with matching color and normal, 25 iterations (50 cm)
+   for surfaces (wall, ground, ceiling), 2 for things (window, door, tree, …), which otherwise
+   spread over plain walls;
+4. merge again (filled patches now touch), then snap boundary cells to the neighbouring object
+   whose color they match better.
+
+Result: 153 → 88 objects (wall pieces 76 → 30), 46 % → 75 % of the texels labelled, 10 s for the
+whole map (4.7 M texels, 3.9 M cells; 3.7 GB GPU, to be reduced for the online budget, e.g. run
+per region or with int32 neighbour tables). Walls become few large objects, windows / door / tree
+stay separate, the ground is one surface. Open: the door object still contains the recess next
+to it; fragments along some edges.
+
 ## 4. Implementation order
 
 1. **`InstanceLayer` + integrator, no association** (3.1). Feed ground-truth instance images with

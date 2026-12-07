@@ -49,6 +49,8 @@ def main():
     ap.add_argument("--prompt_score", type=float, default=0.6)
     ap.add_argument("--prompt_recall", type=float, default=0.5)
     ap.add_argument("--prompt_other", type=float, default=0.3, help="max share of the mask on other objects")
+    ap.add_argument("--grow_px", type=int, default=8, help="prompt masks are clipped to the object's footprint dilated by this (-1: off)")
+    ap.add_argument("--max_outside", type=float, default=0.25, help="reject prompt masks with more than this share outside the dilated footprint")
     ap.add_argument("--max_overlap", type=float, default=0.2, help="discovered masks: max share on prompt masks")
     ap.add_argument("--erode", type=int, default=3)
     ap.add_argument("--iou", type=float, default=0.3)
@@ -94,6 +96,8 @@ def main():
     del pos, nrm
     n = len(pos_t)
     id1 = torch.zeros(n, dtype=torch.int32, device=dev); w1 = torch.zeros(n, device=dev)
+    seen_n = torch.zeros(n, dtype=torch.int16, device=dev)    # keyframes in which a texel is visible
+    masked_n = torch.zeros(n, dtype=torch.int16, device=dev)  # ... and inside a mask (not at an edge)
     id2 = torch.zeros(n, dtype=torch.int32, device=dev); w2 = torch.zeros(n, device=dev)
     next_id = 1
     cos_max = float(np.cos(np.radians(a.max_angle)))
@@ -134,6 +138,7 @@ def main():
             pred.set_image(img)
         t2 = sync(); T["encode"] += t2 - t1
         vis, pix = LB.visible(pos_t, nrm_t, r, cam, W, H, valid, a.max_dist, cos_max)
+        seen_n[vis] += 1
         pv = pix[vis]
         obj = torch.where((w1[vis] >= 1) & (w1[vis] > w2[vis]), id1[vis], 0).long()
         t3 = sync(); T["visibility"] += t3 - t2
@@ -176,6 +181,19 @@ def main():
                     recall = (in_m & own).sum(1).float() / cnt[cand[sl]].float()
                     other = (in_m & ~own).sum(1).float() / in_m.sum(1).clamp(min=1).float()
                     acc = (score[:, 0].float() >= a.prompt_score) & (recall >= a.prompt_recall) & (other <= a.prompt_other)
+                    if a.grow_px >= 0:
+                        # footprint of the object's projected texels, dilated: a mask mostly outside it leaked
+                        # (e.g. onto unlabelled wall around a door) -> reject; otherwise clip it, so an object
+                        # grows by at most grow_px per view
+                        kk, jj = torch.nonzero(own, as_tuple=True)
+                        fp = torch.zeros((len(own), H * W), device=dev)
+                        fp[kk, pv[sel][jj]] = 1
+                        k_ = 2 * a.grow_px + 1
+                        fp = torch.nn.functional.max_pool2d(fp.view(-1, 1, H, W), k_, 1, a.grow_px).view(len(own), -1) > 0
+                        outside = (mk & ~fp).sum(1).float() / mk.sum(1).clamp(min=1).float()
+                        acc &= outside <= a.max_outside
+                        mk = mk & fp
+                        stats["leak_rejected"] = stats.get("leak_rejected", 0) + int(((outside > a.max_outside) & (score[:, 0].float() >= a.prompt_score)).sum())
                     stats["prompts"] += len(oids[sl])
                     for j in torch.nonzero(acc).squeeze(1).tolist():
                         accepted.append((int(mk[j].sum()), mk[j], int(oids[sl][j])))
@@ -247,6 +265,7 @@ def main():
         l = li[pv].long()
         keep = ~edge[pv]                      # as label_bake: texels at label edges do not count at all
         vv_, l = vis[keep], l[keep]
+        masked_n[vv_[l > 0]] += 1
         if (l > 0).any():
             lut = torch.tensor(slot_obj, dtype=torch.int32, device=dev)
             g_of = lut[l]
@@ -323,6 +342,8 @@ def main():
           "ms per keyframe: " + ", ".join(f"{q} {1000 * s / k:.0f}" for q, s in T.items()) +
           f" (total {1000 * sum(T.values()) / k:.0f}); GPU peak {torch.cuda.max_memory_allocated() / 2**20:.0f} MiB", flush=True)
     LB.write_labels(label, chunks, a.export, a.out)
+    np.savez_compressed(f"{a.out}/state.npz", id1=id1.cpu().numpy(), w1=w1.cpu().numpy(), id2=id2.cpu().numpy(),
+                        w2=w2.cpu().numpy(), seen=seen_n.cpu().numpy(), masked=masked_n.cpu().numpy(), label=label)
     if a.classify:
         import collections, json, colorsys
         groups = RCR.class_groups(classes)
@@ -340,6 +361,9 @@ def main():
                           text_only=[[classes[i], round(v, 4)] for i, v in zip(ti.tolist(), tv.tolist())],
                           texels=int((label == g).sum()))
         json.dump(dict(classes=classes, groups=groups, objects=res), open(f"{a.out}/classes.json", "w"), indent=1)
+        vg = sorted(views)
+        np.savez(f"{a.out}/view_features.npz", ids=np.array(vg),
+                 feat=torch.stack([torch.nn.functional.normalize(sum(v[1] for v in views[g]), dim=0) for g in vg]).cpu().numpy())
         print("classes:", dict(collections.Counter(d["cls"] for d in res.values()).most_common()),
               f"({len(res)} of {len(final)} objects; no view: {len(final) - len(res)})")
         if a.gt:

@@ -1,0 +1,282 @@
+"""Post-processing of the online texel objects: merge, delete, fill, snap edges (GPU, 2 cm cells).
+
+refine_objects.py <export_dir> <online_out_dir> <out_dir> [--cell 0.02] ...
+
+Input: online_labels.py --classify output (state.npz, classes.json, view_features.npz).
+The texels are binned into cells (--cell); cells carry mean color (texture), mean normal and the
+majority object label. 26-neighbourhood between cells via a sorted key table.
+
+1. merge   adjacent objects (>= --min_contact neighbouring cell pairs) are joined when there is no
+           color edge between them (mean color of the cells on both sides of the contact, distance
+           < --merge_color) and the surface continues across the contact (mean |dot| of the cell
+           normals on both sides > --merge_normal), and they either have
+           the same class or contest the same texels (second candidate of the vote, --covote share).
+2. delete  objects of impossible classes on a surface (sky) and unstable objects (mean share of the
+           keyframes in which a texel was inside a mask that voted for the leader < --min_support).
+3. fill    unlabelled cells take the label of a labelled neighbour if color (< --fill_color) and
+           normal (> --fill_normal) match it; repeated --fill_iters times (1 cell per iteration).
+4. snap    boundary cells move to the neighbouring object whose adjacent cells match their color
+           better (by > --snap_margin), --snap_iters times.
+
+Texels take the label of their cell where it changed (merged, deleted, filled, snapped); other
+texels keep their own label (2 cm detail inside the cells is kept).
+out_dir: label export as label_bake.py, classes per object (merged objects keep the class of the
+larger part), stats.json; out_dir/classes: texels colored by class.
+"""
+import argparse, collections, colorsys, json, os, sys, time
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import label_bake as LB  # noqa: E402
+
+OFFS = [(dx, dy, dz) for dx in (-1, 0, 1) for dy in (-1, 0, 1) for dz in (-1, 0, 1) if (dx, dy, dz) != (0, 0, 0)]
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("export"); ap.add_argument("online"); ap.add_argument("out")
+    ap.add_argument("--cell", type=float, default=0.02)
+    ap.add_argument("--min_contact", type=int, default=20)
+    ap.add_argument("--merge_color", type=float, default=0.06)
+    ap.add_argument("--merge_normal", type=float, default=0.9)
+    ap.add_argument("--covote", type=float, default=0.2)
+    ap.add_argument("--min_support", type=float, default=0.35)
+    ap.add_argument("--fill_color", type=float, default=0.08)
+    ap.add_argument("--fill_normal", type=float, default=0.85)
+    ap.add_argument("--fill_iters", type=int, default=25)
+    ap.add_argument("--thing_grow", type=int, default=2, help="fill iterations for non-surface objects (window, door, tree, ...)")
+    ap.add_argument("--snap_margin", type=float, default=0.02)
+    ap.add_argument("--snap_iters", type=int, default=3)
+    ap.add_argument("--steps", default="merge,delete,fill,snap")
+    a = ap.parse_args()
+    import cv2, torch
+    dev = "cuda"
+    torch.cuda.set_per_process_memory_fraction(3.5 * 2**30 / torch.cuda.get_device_properties(0).total_memory)
+    steps = set(a.steps.split(","))
+    t0 = time.time()
+    idx, pos, nrm, chunks = LB.texels(a.export)
+    col = []
+    for c, pix in chunks:
+        img = cv2.cvtColor(cv2.imread(f"{a.export}/chunks/{c['name']}.jpg"), cv2.COLOR_BGR2RGB).reshape(-1, 3)
+        col.append(img[pix])
+    col = np.concatenate(col).astype(np.float32) / 255
+    z = np.load(f"{a.online}/state.npz")
+    label0 = z["label"].astype(np.int64)
+    cls_info = json.load(open(f"{a.online}/classes.json"))["objects"]
+    cls = {int(g): d["cls"] for g, d in cls_info.items()}
+    P_ = torch.from_numpy(pos).to(dev); N_ = torch.from_numpy(nrm).to(dev); C_ = torch.from_numpy(col).to(dev)
+    L = torch.from_numpy(label0).to(dev)
+    w1 = torch.from_numpy(z["w1"]).to(dev); w2 = torch.from_numpy(z["w2"]).to(dev)
+    id2 = torch.from_numpy(z["id2"].astype(np.int64)).to(dev)
+    msk = torch.from_numpy(z["masked"].astype(np.float32)).to(dev)
+    n_obj = int(label0.max()) + 1
+    stats = dict(objects_in=int(len(np.unique(label0[label0 > 0]))), labelled_in=float((label0 > 0).mean()))
+    # --- cells
+    q = torch.floor(P_ / a.cell).long()
+    q -= q.min(0).values
+    q += 1
+    dims = q.max(0).values + 2
+    key = (q[:, 0] * dims[1] + q[:, 1]) * dims[2] + q[:, 2]
+    ukey, cell = torch.unique(key, return_inverse=True)
+    nc = len(ukey)
+    cnt = torch.bincount(cell, minlength=nc).float()
+    ccol = torch.zeros((nc, 3), device=dev).index_add_(0, cell, C_) / cnt[:, None]
+    cnrm = torch.nn.functional.normalize(torch.zeros((nc, 3), device=dev).index_add_(0, cell, N_), dim=1)
+
+    def cell_labels(lab):
+        """majority label of the labelled texels per cell (0 if none)."""
+        s = lab > 0
+        k = cell[s] * n_obj + lab[s]
+        uk, c = torch.unique(k, return_counts=True)
+        cl, ob = uk // n_obj, uk % n_obj
+        best = torch.zeros(nc, dtype=torch.long, device=dev).scatter_reduce(0, cl, c, "amax")
+        win = c == best[cl]
+        out = torch.zeros(nc, dtype=torch.long, device=dev)
+        out[cl[win]] = ob[win]
+        return out
+
+    nb = torch.full((nc, len(OFFS)), -1, dtype=torch.long, device=dev)
+    for i, (dx, dy, dz) in enumerate(OFFS):
+        k2 = ukey + (dx * dims[1] + dy) * dims[2] + dz
+        j = torch.searchsorted(ukey, k2).clamp(max=nc - 1)
+        nb[:, i] = torch.where(ukey[j] == k2, j, -1)
+    cl = cell_labels(L)
+    print(f"{len(pos)} texels, {nc} cells of {a.cell * 100:.0f} cm, {time.time() - t0:.1f} s", flush=True)
+    remap = torch.arange(n_obj, device=dev)
+
+    SUPER = {c: "ground" for c in ("floor", "pavement", "road", "grass", "cobblestone ground", "curb")}
+    SUPER.update({"wall": "wall", "building facade": "wall", "ceiling": "ceiling", "roof": "ceiling"})
+    STUFF = set(SUPER)
+
+    def merge(L, cl, tag):
+        """join adjacent objects without a color edge between them (see module doc); returns remap."""
+        a_ = cl[:, None].expand_as(nb)
+        b_ = torch.where(nb >= 0, cl[nb.clamp(min=0)], 0)
+        m = (a_ > 0) & (b_ > 0) & (a_ != b_)
+        ci = torch.arange(nc, device=dev)[:, None].expand_as(nb)[m]
+        cj = nb[m]
+        A, B = a_[m], b_[m]
+        del a_, b_, m
+        lo, hi = torch.minimum(A, B), torch.maximum(A, B)
+        pk = lo * n_obj + hi
+        upk, inv, ncontact = torch.unique(pk, return_inverse=True, return_counts=True)
+        side_lo = torch.where(A == lo, ci, cj); side_hi = torch.where(A == lo, cj, ci)
+        c_lo = torch.zeros((len(upk), 3), device=dev).index_add_(0, inv, ccol[side_lo]) / ncontact[:, None]
+        c_hi = torch.zeros((len(upk), 3), device=dev).index_add_(0, inv, ccol[side_hi]) / ncontact[:, None]
+        dcol = (c_lo - c_hi).norm(dim=1) / np.sqrt(3)
+        # surface continuity along the contact: local cell normals on both sides (orientation-free)
+        ndot = torch.zeros(len(upk), device=dev).index_add_(0, inv, (cnrm[side_lo] * cnrm[side_hi]).sum(1).abs()) / ncontact
+        osize = torch.bincount(L, minlength=n_obj).float()
+        cv = (L > 0) & (id2 > 0) & (w2 >= 2) & (id2 != L)
+        ck = torch.minimum(L[cv], id2[cv]) * n_obj + torch.maximum(L[cv], id2[cv])
+        uck, ccnt = torch.unique(ck, return_counts=True)
+        covote = torch.zeros(len(upk), device=dev)
+        if len(uck):
+            j = torch.searchsorted(uck, upk).clamp(max=len(uck) - 1)
+            covote = torch.where(uck[j] == upk, ccnt[j].float(), 0.0) / torch.minimum(osize[upk // n_obj], osize[upk % n_obj]).clamp(min=1)
+        sup = lambda g: SUPER.get(cls.get(g), cls.get(g))
+        same_cls = torch.tensor([sup(int(p) // n_obj) == sup(int(p) % n_obj) for p in upk.tolist()], device=dev, dtype=torch.bool)
+        ok = (ncontact >= a.min_contact) & (dcol < a.merge_color) & (ndot > a.merge_normal) & (same_cls | (covote > a.covote))
+        ok |= (ncontact >= a.min_contact) & (covote > 2 * a.covote)
+        sc = same_cls & (ncontact >= a.min_contact)
+        if sc.any():
+            q_ = lambda x: np.percentile(x[sc].float().cpu().numpy(), [10, 25, 50, 75, 90]).round(3).tolist()
+            print(f"  same-class pairs with contact: {int(sc.sum())}; color distance p10..p90 {q_(dcol)}; normal dot {q_(ndot)}; "
+                  f"fail color {int((sc & (dcol >= a.merge_color)).sum())}, fail normal {int((sc & (ndot <= a.merge_normal)).sum())}", flush=True)
+        parent = list(range(n_obj))
+
+        def find(x):
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]; x = parent[x]
+            return x
+        osz = osize.tolist()
+        merged = 0
+        for p in upk[ok].tolist():
+            x, y = find(p // n_obj), find(p % n_obj)
+            if x != y:
+                if osz[x] < osz[y]:
+                    x, y = y, x
+                parent[y] = x; osz[x] += osz[y]; merged += 1
+        stats[f"merged_{tag}"] = merged
+        print(f"merge ({tag}): {int(ok.sum())} of {len(upk)} adjacent pairs qualify, {merged} merges", flush=True)
+        return torch.tensor([find(i) for i in range(n_obj)], device=dev)
+
+    # --- 1. merge
+    if "merge" in steps:
+        remap = merge(L, cl, "first")
+        L = remap[L]; cl = remap[cl]
+
+    # --- 2. delete
+    if "delete" in steps:
+        support = torch.where(msk > 0, w1 / msk.clamp(min=1), 0.0)
+        s = L > 0
+        osup = torch.zeros(n_obj, device=dev).index_add_(0, L[s], support[s]) / torch.bincount(L[s], minlength=n_obj).clamp(min=1).float()
+        objs = torch.unique(L[s]).tolist()
+        dele = [g for g in objs if float(osup[g]) < a.min_support or cls.get(g) == "sky"]
+        stats["deleted"] = {str(g): dict(cls=cls.get(g), support=round(float(osup[g]), 3), texels=int((L == g).sum())) for g in dele}
+        if dele:
+            dl = torch.tensor(dele, device=dev)
+            L[torch.isin(L, dl)] = 0; cl[torch.isin(cl, dl)] = 0
+        print(f"delete: {len(dele)} objects (support < {a.min_support} or sky); support quartiles of the rest "
+              f"{np.percentile([float(osup[g]) for g in objs if g not in dele], [25, 50, 75]).round(2).tolist()}", flush=True)
+    # cell labels from the (merged / cleaned) texel labels
+    cl = cell_labels(L)
+    cl_orig = cl.clone()
+
+    CH = 300_000          # cells per chunk (GPU memory: CH x 26 neighbours)
+
+    # --- 3. fill
+    if "fill" in steps:
+        is_stuff = torch.zeros(n_obj, dtype=torch.bool, device=dev)
+        for g, c in cls.items():
+            if c in STUFF and g < n_obj:
+                is_stuff[g] = True
+        is_stuff = is_stuff[remap] | is_stuff     # merged roots keep the stuff flag of their parts
+        filled = 0
+        it = 0
+        for it in range(a.fill_iters):
+            un = torch.nonzero(cl == 0).squeeze(1)
+            upd_i, upd_l = [], []
+            for b in range(0, len(un), CH):
+                u_ = un[b:b + CH]
+                nbu = nb[u_]
+                ok = nbu >= 0
+                nbc = nbu.clamp(min=0)
+                nl = torch.where(ok, cl[nbc], 0)
+                front = (nl > 0).any(1)
+                if not front.any():
+                    continue
+                u_, nbc, ok, nl = u_[front], nbc[front], ok[front], nl[front]
+                dc = (ccol[nbc] - ccol[u_][:, None]).norm(dim=2) / np.sqrt(3)
+                dn = (cnrm[nbc] * cnrm[u_][:, None]).sum(2)
+                good = ok & (nl > 0) & (dc < a.fill_color) & (dn > a.fill_normal)
+                if it >= a.thing_grow:
+                    good &= is_stuff[nl]
+                score = torch.where(good, 1.0 - dc, -1.0)
+                bi = score.argmax(1)
+                take = score.gather(1, bi[:, None]).squeeze(1) > 0
+                upd_i.append(u_[take]); upd_l.append(nl.gather(1, bi[:, None]).squeeze(1)[take])
+            n_up = sum(len(x) for x in upd_i)
+            if not n_up:
+                break
+            cl[torch.cat(upd_i)] = torch.cat(upd_l)
+            filled += n_up
+        stats["filled_cells"] = filled
+        print(f"fill: {filled} cells in {it + 1} iterations", flush=True)
+
+    if "merge" in steps and "fill" in steps:
+        L2 = torch.where((cl != cl_orig)[cell], cl[cell], L)
+        remap2 = merge(L2, cl, "after fill")
+        cl = remap2[cl]; L = remap2[L]; cl_orig = remap2[cl_orig]
+
+    # --- 4. snap
+    if "snap" in steps:
+        moved = 0
+        for it in range(a.snap_iters):
+            upd_i, upd_l = [], []
+            for b in range(0, nc, CH):
+                ci = torch.arange(b, min(b + CH, nc), device=dev)
+                nbb = nb[ci]
+                nl = torch.where(nbb >= 0, cl[nbb.clamp(min=0)], 0)
+                bnd = (cl[ci] > 0) & ((nl > 0) & (nl != cl[ci][:, None])).any(1)
+                bi, nlb, nbb = ci[bnd], nl[bnd], nbb[bnd].clamp(min=0)
+                own = nlb == cl[bi][:, None]
+                # color of the cell vs. the mean color of its own-object neighbours and vs. each other-object neighbour
+                cown = (ccol[nbb] * own[..., None]).sum(1) / own.sum(1, keepdim=True).clamp(min=1)
+                d_own = (ccol[bi] - cown).norm(dim=1) / np.sqrt(3)
+                d_nb = (ccol[nbb] - ccol[bi][:, None]).norm(dim=2) / np.sqrt(3)
+                d_nb = torch.where((nlb > 0) & ~own, d_nb, 9.0)
+                j = d_nb.argmin(1)
+                better = (d_nb.gather(1, j[:, None]).squeeze(1) + a.snap_margin < d_own) & (own.sum(1) <= 13)
+                upd_i.append(bi[better]); upd_l.append(nlb.gather(1, j[:, None]).squeeze(1)[better])
+            n_up = sum(len(x) for x in upd_i)
+            if n_up:
+                cl[torch.cat(upd_i)] = torch.cat(upd_l)
+            moved += n_up
+        stats["snapped_cells"] = moved
+        print(f"snap: {moved} cell moves", flush=True)
+
+    # --- back to texels: cells whose label changed overwrite their texels
+    changed = cl != cl_orig
+    newL = torch.where(changed[cell], cl[cell], L)
+    label = newL.cpu().numpy()
+    ids, counts = np.unique(label[label > 0], return_counts=True)
+    stats.update(objects_out=int(len(ids)), labelled_out=float((label > 0).mean()), seconds=round(time.time() - t0, 1))
+    print(json.dumps({k: v for k, v in stats.items() if k != "deleted"}), flush=True)
+    os.makedirs(a.out, exist_ok=True)
+    LB.write_labels(label, chunks, a.export, a.out)
+    # classes: a merged object keeps the class of its root (the larger part)
+    classes = json.load(open(f"{a.online}/classes.json"))["classes"]
+    out_cls = {int(g): cls.get(int(g), "unknown") for g in ids}
+    json.dump(dict(stats=stats, objects={str(g): dict(cls=out_cls[g], texels=int(c)) for g, c in zip(ids, counts)}),
+              open(f"{a.out}/refined.json", "w"), indent=1)
+    lut = np.zeros(int(label.max()) + 1, np.int64)
+    for g in ids:
+        lut[g] = classes.index(out_cls[g]) + 1 if out_cls[g] in classes else 0
+    LB.write_labels(lut[label], chunks, a.export, f"{a.out}/classes")
+    print("classes:", dict(collections.Counter(out_cls.values()).most_common()))
+
+
+if __name__ == "__main__":
+    main()

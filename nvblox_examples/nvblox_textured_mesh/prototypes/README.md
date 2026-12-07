@@ -15,6 +15,7 @@ and the tunnel_loop results (`~/bags/tunnel_loop/results`: `kf_coarse15/` keyfra
 | `label_mesh.py` | visibility per keyframe (fisheye z-buffer), mask votes -> persistent object IDs per vertex (IoU association, 2-candidate voting) |
 | `superpoints.py`, `planes.py`, `things.py` | geometric superpoints, planar "stuff" segments, thing proposals / base segments |
 | `label_bake.py`, `compare_texel_vertex.py` | SAM label images -> object IDs per texel of a textured export (GPU, streaming); close-ups vs vertex labels (§3.10) |
+| `refine_objects.py` | post-processing of the online objects on 2 cm cells: merge, delete, fill, snap edges (§3.14) |
 | `radio_classes.py`, `radio_crops.py` | open-vocabulary class per object with C-RADIOv3-B + SigLIP2: averaged patch tokens vs. summary token of the best crops (§3.12; RADIO repo in `~/ISAAC_ROS_WS/venvs/radio_src/RADIO`) |
 | `online_labels.py` | online variant: one encoding per keyframe, box prompts for known objects, point-grid discovery only on uncovered areas (~0.26 s per keyframe, §3.11); `--classify`: RADIO class per object from its best views in the same loop (+80 ms, §3.13) |
 | `box_prompt.py`, `box_aggregate.py`, `run_box_all.sh` | box projection: 3D objects -> box + point prompts per keyframe -> SAM2 -> votes (~1.4 s per keyframe) |
