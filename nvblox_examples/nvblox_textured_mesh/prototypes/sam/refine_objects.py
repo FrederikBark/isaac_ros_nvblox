@@ -49,6 +49,8 @@ def main():
     ap.add_argument("--covote_mixed", action="store_true", help="old co-vote rule: any classes, no normal check for strong co-votes")
     ap.add_argument("--max_orient", type=float, default=0.5, help="max difference of the up- / down-facing share of two objects to merge")
     ap.add_argument("--fill_orient", type=int, default=1, help="fill only into objects of matching orientation (0: off)")
+    ap.add_argument("--split_mixed", type=float, default=0.2, help="split surface objects with at least this share of "
+                    "both horizontal and vertical texels by orientation (0: off)")
     ap.add_argument("--min_support", type=float, default=0.35)
     ap.add_argument("--fill_color", type=float, default=0.08)
     ap.add_argument("--fill_normal", type=float, default=0.85)
@@ -78,8 +80,55 @@ def main():
     w1 = torch.from_numpy(z["w1"]).to(dev); w2 = torch.from_numpy(z["w2"]).to(dev)
     id2 = torch.from_numpy(z["id2"].astype(np.int64)).to(dev)
     msk = torch.from_numpy(z["masked"].astype(np.float32)).to(dev)
-    n_obj = int(label0.max()) + 1
     stats = dict(objects_in=int(len(np.unique(label0[label0 > 0]))), labelled_in=float((label0 > 0).mean()))
+    GROUND_C = ("floor", "pavement", "road", "grass", "cobblestone ground", "curb")
+    if a.split_mixed > 0:
+        # surface objects (wall / ground / ceiling) that contain both much horizontal and much vertical surface
+        # (one SAM mask over facade and street at a grazing angle) are split by orientation: the up-facing
+        # texels become a ground object (most common ground class of the map), the down-facing a ceiling
+        L0 = L.clone()
+        nz = N_[:, 2]
+        upm, dnm, vtm = nz > 0.8, nz < -0.8, nz.abs() < 0.35
+        sL = L0 > 0
+        cnt0 = torch.bincount(L0[sL]).float().clamp(min=1)
+        sh = {k: torch.zeros(len(cnt0), device=dev).index_add_(0, L0[sL], m[sL].float()) / cnt0
+              for k, m in (("up", upm), ("dn", dnm), ("vt", vtm))}
+        gcount = collections.Counter()
+        for g, c in cls.items():
+            if c in GROUND_C and g < len(cnt0):
+                gcount[c] += float(cnt0[g])
+        gcls = gcount.most_common(1)[0][0] if gcount else "floor"
+        nxt = int(L0.max()) + 1
+        splits = {}
+        # surface class from the dominant orientation (RADIO picks "wall" for uneven street patches whose mean
+        # normal is not clearly up)
+        fixed_cls = {}
+        for g in torch.nonzero(cnt0 >= 1).squeeze(1).tolist():
+            c = cls.get(g)
+            if c in ("wall", "building facade", "ceiling", "roof") and sh["up"][g] >= 0.6:
+                cls[g] = gcls
+            elif c in ("wall", "building facade") + GROUND_C and sh["dn"][g] >= 0.6:
+                cls[g] = "ceiling"
+            elif c in GROUND_C + ("ceiling", "roof") and sh["vt"][g] >= 0.6:
+                cls[g] = "wall"
+            if cls.get(g) != c:
+                fixed_cls[str(g)] = [c, cls[g]]
+        stats["class_by_orientation"] = fixed_cls
+        print(f"class by orientation: {len(fixed_cls)} surface objects relabelled", flush=True)
+        for g in torch.nonzero(cnt0 >= 1).squeeze(1).tolist():
+            if cls.get(g) not in ("wall", "building facade") + GROUND_C + ("ceiling", "roof"):
+                continue
+            for part, m, c_new in (("up", upm, gcls), ("dn", dnm, "ceiling")):
+                if sh[part][g] >= a.split_mixed and sh["vt"][g] >= a.split_mixed:
+                    L[(L0 == g) & m] = nxt
+                    cls[nxt] = c_new
+                    splits[str(g)] = splits.get(str(g), []) + [dict(new=nxt, cls=c_new, share=round(float(sh[part][g]), 2))]
+                    nxt += 1
+        stats["split_mixed"] = splits
+        print(f"split: {len(splits)} mixed surface objects split by orientation -> {nxt - int(L0.max()) - 1} new objects", flush=True)
+        del L0
+    label0 = L.cpu().numpy()
+    n_obj = int(label0.max()) + 1
     # --- cells
     q = torch.floor(P_ / a.cell).long()
     q -= q.min(0).values

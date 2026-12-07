@@ -673,6 +673,37 @@ distant facades stay part of the facade; the wall objects still hold some ground
 that already span both. Discovery every 2nd use of each view: 1160 ms, 56 % → 77 % labelled.
 Next: cheaper discovery (fewer seeds inside large masks), classes after refinement.
 
+### 3.16 Fast discovery in the views, surface classes by orientation (2026-12-07)
+
+Profile (views + parts, 50 keyframes): discovery ~970 ms per keyframe, of which ~790 ms in SAM's mask
+decoder (one decoder pass per seed point, the image embedding repeated per point); filtering the masks
+at SAM's 256 px before upsampling (`--disc_lowres`) saves ~3 %. The lever is the number of seeds:
+most land on plain wall / ground that already yielded nothing. `--seed_tries 3`: a per-texel counter
+of discovery runs in which the texel was in the free area; seeds on texels searched 3 times are
+skipped (texel per pixel from the 5 x 5 neighbourhood: up close one texel covers several view
+pixels). Seeds 133 k → 15 k over the sequence, discovery 862 → 111 ms, total ~1.28 s → ~0.64 s per
+keyframe (load / encode inflated by other load on the machine; ~0.55 s without).
+
+With fewer discovered masks, SAM returned facade + street at grazing angles as one mask more often,
+and RADIO called two large street objects "sky" (deleted by the refinement) or, with sky no longer
+allowed (`radio_crops.class_groups`: never a mesh surface), "wall". Refinement now
+- corrects surface classes by orientation (wall / ceiling with >= 60 % up-facing texels → the map's
+  most common ground class, ground with >= 60 % vertical → wall, >= 60 % down-facing → ceiling),
+- splits surface objects with >= 20 % horizontal and >= 20 % vertical texels by orientation
+  (`--split_mixed`).
+
+| | views + parts, all seeds | views + parts, `--seed_tries 3` |
+|---|---|---|
+| online ms per keyframe (discovery) | ~1280 (862) | ~640 (111) |
+| objects after refinement | 72 | 50 |
+| labelled texels | 71 % | 73 % |
+| up-facing texels labelled wall | 1.7 % | 1.2 % |
+| up-facing texels labelled ground | 81 % | 79 % |
+
+Visually equivalent on the four close-ups (window near the path tight and classified, sign separate,
+walls one surface, street ground separate); the tree next to the white wall ends up in the wall in
+both.
+
 ## 4. Implementation order
 
 1. **`InstanceLayer` + integrator, no association** (3.1). Feed ground-truth instance images with

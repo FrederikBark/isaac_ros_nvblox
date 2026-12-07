@@ -37,6 +37,18 @@ def group_quantiles(o, x, n_groups, starts, cnt, qs):
     return [sx[starts + (q * (cnt - 1)).long()] for q in qs]
 
 
+def decode_lowres(pred, coords, labels):
+    """SAM2ImagePredictor._predict for point prompts without upsampling: low-res mask logits
+    (B x 3 x 256 x 256) and predicted IoUs, so discovery filters before paying for full resolution."""
+    sparse, dense = pred.model.sam_prompt_encoder(points=(coords, labels), boxes=None, masks=None)
+    hr = [lv[-1].unsqueeze(0) for lv in pred._features["high_res_feats"]]
+    low, ious, _, _ = pred.model.sam_mask_decoder(
+        image_embeddings=pred._features["image_embed"][-1].unsqueeze(0), image_pe=pred.model.sam_prompt_encoder.get_dense_pe(),
+        sparse_prompt_embeddings=sparse, dense_prompt_embeddings=dense, multimask_output=True,
+        repeat_image=coords.shape[0] > 1, high_res_features=hr)
+    return low, ious
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("export"); ap.add_argument("keyframes"); ap.add_argument("out")
@@ -76,6 +88,11 @@ def main():
     ap.add_argument("--part_share", type=float, default=0.8, help="share of an object inside a prompt mask to be its part")
     ap.add_argument("--part_size", type=float, default=0.5, help="a part has at most this share of the larger object's size")
     ap.add_argument("--big_mask", type=float, default=0.08, help="masks above this share of the valid image are large (--parts)")
+    ap.add_argument("--seed_tries", type=int, default=0, help="skip discovery seeds on texels already searched in this "
+                    "many discovery runs (0: off)")
+    ap.add_argument("--disc_lowres", action="store_true", help="discovery: filter the masks (IoU, stability) at "
+                    "SAM's 256 px before upsampling only the kept ones")
+    ap.add_argument("--profile", action="store_true", help="extra timings (GPU syncs)")
     ap.add_argument("--gt", default="", help="{object: [classes]} json -> accuracy (object IDs of the same run)")
     a = ap.parse_args()
     import cv2, torch
@@ -108,6 +125,7 @@ def main():
     id1 = torch.zeros(n, dtype=torch.int32, device=dev); w1 = torch.zeros(n, device=dev)
     seen_n = torch.zeros(n, dtype=torch.int16, device=dev)    # keyframes in which a texel is visible
     masked_n = torch.zeros(n, dtype=torch.int16, device=dev)  # ... and inside a mask (not at an edge)
+    tried_n = torch.zeros(n, dtype=torch.int16, device=dev)   # discovery runs in which a texel was in the free area
     id2 = torch.zeros(n, dtype=torch.int32, device=dev); w2 = torch.zeros(n, device=dev)
     next_id = 1
     cos_max = float(np.cos(np.radians(a.max_angle)))
@@ -237,24 +255,58 @@ def main():
                 gx = ((torch.arange(a.grid, device=dev) + 0.5) / a.grid)
                 gy, gx = torch.meshgrid(gx * H, gx * W, indexing="ij")
                 gpts = torch.stack([gx.reshape(-1), gy.reshape(-1)], 1)
-                gpts = gpts[free[gpts[:, 1].long() * W + gpts[:, 0].long()]]
+                gpix = gpts[:, 1].long() * W + gpts[:, 0].long()
+                keep_p = free[gpix]
+                if a.seed_tries > 0:
+                    # seeds on texels that were in the free area of --seed_tries discovery runs without
+                    # becoming part of an object are skipped (plain wall / ground yields nothing again)
+                    # texel per pixel; near the camera a texel covers several pixels: a texel of the 5 x 5
+                    # neighbourhood (indices < 2^24 are exact in float32)
+                    pmap = torch.full((H * W,), -1.0, device=dev)
+                    pmap[pv] = vis.float()
+                    pmap = torch.nn.functional.max_pool2d(pmap.view(1, 1, H, W), 5, 1, 2).view(-1)
+                    tx = pmap[gpix].long()
+                    keep_p &= (tx < 0) | (tried_n[tx.clamp(min=0)] < a.seed_tries)
+                    fv = free[pv]
+                    tried_n[vis[fv]] += 1
+                if a.profile:
+                    inbig = ((li > 0) & big[li])[gpix]
+                    pm2 = torch.full((H * W,), -1.0, device=dev); pm2[pv] = vis.float()
+                    pm2 = torch.nn.functional.max_pool2d(pm2.view(1, 1, H, W), 5, 1, 2).view(-1)
+                    for k_n, m_ in (("seeds_in_large_masks", keep_p & inbig), ("seeds_free", keep_p & ~inbig),
+                                    ("seeds_no_texel", keep_p & (pm2[gpix] < 0)), ("seeds_skipped", free[gpix] & ~keep_p)):
+                        stats[k_n] = stats.get(k_n, 0) + int(m_.sum())
+                gpts = gpts[keep_p]
                 stats["discovery_runs"] += 1; stats["discovery_points"] += len(gpts)
                 keep_m, keep_s, keep_b = [], [], []
                 for b in range(0, len(gpts), a.disc_batch):
                     p_ = gpts[b:b + a.disc_batch, None, :]
+                    if a.profile:
+                        td = sync()
                     with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
                         _, coords, labels, _ = pred._prep_prompts(p_, torch.ones(p_.shape[:2], dtype=torch.int, device=dev),
                                                                   None, None, normalize_coords=True)
-                        logits, ious, _ = pred._predict(coords, labels, None, multimask_output=True, return_logits=True)
+                        if a.disc_lowres:
+                            logits, ious = decode_lowres(pred, coords, labels)
+                        else:
+                            logits, ious, _ = pred._predict(coords, labels, None, multimask_output=True, return_logits=True)
+                    if a.profile:
+                        T["disc_decode"] = T.get("disc_decode", 0.0) + sync() - td
                     logits, ious = logits.flatten(0, 1), ious.flatten(0, 1).float()
                     k_ = ious > 0.8
                     logits, ious = logits[k_], ious[k_]
                     if not len(ious):
                         continue
-                    stab = calculate_stability_score(logits, 0.0, 1.0)
+                    # (with --disc_lowres the stability is measured on the 256 x 256 logits)
+                    stab = calculate_stability_score(logits.float(), 0.0, 1.0)
                     k_ = stab >= 0.9
                     if not k_.any():
                         continue
+                    if a.disc_lowres:
+                        with torch.inference_mode():
+                            logits = pred._transforms.postprocess_masks(logits[k_][:, None].float(), pred._orig_hw[-1])[:, 0]
+                        ious = ious[k_]
+                        k_ = torch.ones(len(logits), dtype=torch.bool, device=dev)
                     mk = (logits[k_] > 0).reshape(int(k_.sum()), -1) & valid.view(1, -1)
                     ious = ious[k_]
                     area = mk.sum(1)

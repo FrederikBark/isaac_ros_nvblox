@@ -73,7 +73,9 @@ VERT = ["wall", "building facade", "window", "door", "glass door", "gate", "fenc
 def class_groups(classes):
     """Allowed classes per geometry group (up / down / vertical / other)."""
     groups = {"up": GROUND, "down": CEIL, "vertical": VERT,
-              "other": [c for c in classes if c not in GROUND + CEIL] + ["stairs", "flower bed"]}
+              "other": [c for c in classes if c not in GROUND + CEIL + ["sky"]] + ["stairs", "flower bed"]}
+    # sky is never a mesh surface: kept in the class list (its text embedding attracts sky-like crops
+    # away from the real classes) but never assigned
     return {k: [c for c in dict.fromkeys(v) if c in classes] for k, v in groups.items()}
 
 
