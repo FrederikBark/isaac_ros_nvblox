@@ -10,11 +10,16 @@ majority object label. 26-neighbourhood between cells via a sorted key table.
            color edge between them (mean color of the cells on both sides of the contact, distance
            < --merge_color) and the surface continues across the contact (mean |dot| of the cell
            normals on both sides > --merge_normal), and they either have
-           the same class or contest the same texels (second candidate of the vote, --covote share).
+           the same class or contest the same texels (second candidate of the vote, --covote share);
+           a thing (window, door, ...) and a surface, or two different surfaces (wall, ground, ceiling), never
+           merge on co-votes; a co-vote merge without color check still needs surface continuity; objects
+           whose up- or down-facing share differs by more than --max_orient never merge.
 2. delete  objects of impossible classes on a surface (sky) and unstable objects (mean share of the
            keyframes in which a texel was inside a mask that voted for the leader < --min_support).
 3. fill    unlabelled cells take the label of a labelled neighbour if color (< --fill_color) and
-           normal (> --fill_normal) match it; repeated --fill_iters times (1 cell per iteration).
+           normal (> --fill_normal) match it and the cell's orientation suits the object (no up-facing
+           cells into vertical objects etc., --fill_orient; cells of wall / ground / ceiling objects with the
+           wrong orientation are released first); repeated --fill_iters times (1 cell per iteration).
 4. snap    boundary cells move to the neighbouring object whose adjacent cells match their color
            better (by > --snap_margin), --snap_iters times.
 
@@ -41,6 +46,9 @@ def main():
     ap.add_argument("--merge_color", type=float, default=0.06)
     ap.add_argument("--merge_normal", type=float, default=0.9)
     ap.add_argument("--covote", type=float, default=0.2)
+    ap.add_argument("--covote_mixed", action="store_true", help="old co-vote rule: any classes, no normal check for strong co-votes")
+    ap.add_argument("--max_orient", type=float, default=0.5, help="max difference of the up- / down-facing share of two objects to merge")
+    ap.add_argument("--fill_orient", type=int, default=1, help="fill only into objects of matching orientation (0: off)")
     ap.add_argument("--min_support", type=float, default=0.35)
     ap.add_argument("--fill_color", type=float, default=0.08)
     ap.add_argument("--fill_normal", type=float, default=0.85)
@@ -137,8 +145,30 @@ def main():
             covote = torch.where(uck[j] == upk, ccnt[j].float(), 0.0) / torch.minimum(osize[upk // n_obj], osize[upk % n_obj]).clamp(min=1)
         sup = lambda g: SUPER.get(cls.get(g), cls.get(g))
         same_cls = torch.tensor([sup(int(p) // n_obj) == sup(int(p) % n_obj) for p in upk.tolist()], device=dev, dtype=torch.bool)
-        ok = (ncontact >= a.min_contact) & (dcol < a.merge_color) & (ndot > a.merge_normal) & (same_cls | (covote > a.covote))
-        ok |= (ncontact >= a.min_contact) & (covote > 2 * a.covote)
+        # thing (window, door, tree, ...) vs. stuff (wall, ground, ceiling): contested texels mean a part inside a
+        # surface, not one object -> never merged on co-votes
+        # likewise two different surfaces (wall / ground / ceiling); a strong co-vote alone still needs the surface
+        # to continue across the contact
+        fam = lambda g: sup(g) in ("ground", "wall", "ceiling")
+        mixed = torch.tensor([fam(int(p) // n_obj) != fam(int(p) % n_obj) or
+                              (fam(int(p) // n_obj) and sup(int(p) // n_obj) != sup(int(p) % n_obj)) for p in upk.tolist()],
+                             device=dev, dtype=torch.bool)
+        strong = (covote > 2 * a.covote) & (ndot > a.merge_normal)
+        # orientation of the whole objects: share of up- and down-facing texels; a mostly horizontal object never
+        # joins a mostly vertical one (the smoothed mesh bends continuously at wall / ground corners)
+        sL = L > 0
+        ocnt = torch.bincount(L[sL], minlength=n_obj).float().clamp(min=1)
+        up = torch.zeros(n_obj, device=dev).index_add_(0, L[sL], (N_[sL, 2] > 0.8).float()) / ocnt
+        dn = torch.zeros(n_obj, device=dev).index_add_(0, L[sL], (N_[sL, 2] < -0.8).float()) / ocnt
+        lo_, hi_ = upk // n_obj, upk % n_obj
+        orient = ((up[lo_] - up[hi_]).abs() <= a.max_orient) & ((dn[lo_] - dn[hi_]).abs() <= a.max_orient)
+        stats[f"orient_blocked_{tag}"] = int(((ncontact >= a.min_contact) & ~orient).sum())
+        if a.covote_mixed:
+            mixed[:] = False
+            strong = covote > 2 * a.covote
+        ok = (ncontact >= a.min_contact) & (dcol < a.merge_color) & (ndot > a.merge_normal) & (same_cls | ((covote > a.covote) & ~mixed))
+        ok |= (ncontact >= a.min_contact) & strong & ~mixed
+        ok &= orient
         sc = same_cls & (ncontact >= a.min_contact)
         if sc.any():
             q_ = lambda x: np.percentile(x[sc].float().cpu().numpy(), [10, 25, 50, 75, 90]).round(3).tolist()
@@ -193,6 +223,20 @@ def main():
             if c in STUFF and g < n_obj:
                 is_stuff[g] = True
         is_stuff = is_stuff[remap] | is_stuff     # merged roots keep the stuff flag of their parts
+        # orientation of each object (share of up- / down-facing texels) and of each cell: horizontal cells do not
+        # join vertical objects and vice versa (fill would otherwise run around the smoothed wall / ground corners)
+        sL = L > 0
+        ocnt = torch.bincount(L[sL], minlength=n_obj).float().clamp(min=1)
+        o_up = torch.zeros(n_obj, device=dev).index_add_(0, L[sL], (N_[sL, 2] > 0.8).float()) / ocnt
+        o_dn = torch.zeros(n_obj, device=dev).index_add_(0, L[sL], (N_[sL, 2] < -0.8).float()) / ocnt
+        c_up, c_dn, c_vert = cnrm[:, 2] > 0.8, cnrm[:, 2] < -0.8, cnrm[:, 2].abs() < 0.35
+        if a.fill_orient:
+            # cells of a surface object whose orientation contradicts it (ground cells in a wall object) are released
+            # and re-filled from neighbours of matching orientation
+            st = (cl > 0) & is_stuff[cl]
+            bad = st & ((c_up & (o_up[cl] < 0.3)) | (c_dn & (o_dn[cl] < 0.3)) | (c_vert & ((o_up[cl] > 0.7) | (o_dn[cl] > 0.7))))
+            cl[bad] = 0
+            stats["released_cells"] = int(bad.sum())
         filled = 0
         it = 0
         for it in range(a.fill_iters):
@@ -211,6 +255,9 @@ def main():
                 dc = (ccol[nbc] - ccol[u_][:, None]).norm(dim=2) / np.sqrt(3)
                 dn = (cnrm[nbc] * cnrm[u_][:, None]).sum(2)
                 good = ok & (nl > 0) & (dc < a.fill_color) & (dn > a.fill_normal)
+                if a.fill_orient:
+                    cu, cd, cv_ = c_up[u_][:, None], c_dn[u_][:, None], c_vert[u_][:, None]
+                    good &= ~(cu & (o_up[nl] < 0.3)) & ~(cd & (o_dn[nl] < 0.3)) & ~(cv_ & ((o_up[nl] > 0.7) | (o_dn[nl] > 0.7)))
                 if it >= a.thing_grow:
                     good &= is_stuff[nl]
                 score = torch.where(good, 1.0 - dc, -1.0)

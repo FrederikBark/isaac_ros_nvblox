@@ -631,6 +631,48 @@ per region or with int32 neighbour tables). Walls become few large objects, wind
 stay separate, the ground is one surface. Open: the door object still contains the recess next
 to it; fragments along some edges.
 
+### 3.15 Undistorted views, parts inside objects, safer merges (2026-12-07)
+
+SAM2 had been run on the whole half-resolution fisheye (SAM resizes every input to 1024 px, so a
+facade a few metres away is 100–200 px, windows ~20 px, boxes are axis-aligned in a curved image).
+Projecting the labels back into the keyframes showed the 3D side is fine (objects sit on the image
+windows); the bleed comes from box prompts spanning two windows plus the wall between, and from
+RADIO classifying whole-facade crops.
+
+`online_labels.py --persp name:yaw:pitch:every[:disc_every],...` resamples each keyframe into
+undistorted 1024 px pinhole views (90°) and runs prompts, discovery and votes per view; each view
+has its own cadence. The wide-angle camera looks ~55° upward, so the views used are front
+horizontal (pitch 55°, every keyframe), left / right (±60°, pitch 40°, every 2nd), up (pitch 0°,
+upper facades, every 3rd); 2.3 views per keyframe. Fisheye mode is unchanged (bit-identical).
+
+At 1024 px SAM returns whole facades as one mask, which then outvoted its windows, and the
+refinement collapsed most of the scene into one object (co-vote merges without any color or class
+check). Fixes:
+
+- `--parts` (online): an object mostly (80 %) inside a prompt mask and at most half its size is a
+  part: it does not count as "other", is not cut by the leak footprint and is removed from the
+  larger object's mask; discovery may seed inside masks larger than 8 % of the image, and a
+  discovered mask much smaller than such a mask replaces it there.
+- refine: no co-vote merges between a thing (window, door, tree, …) and a surface or between two
+  different surfaces; a strong co-vote without color check needs surface continuity; objects whose
+  up- / down-facing share differs by > 0.5 never merge; fill only into objects of matching
+  orientation, and cells of a surface object with the wrong orientation are released first (the
+  smoothed mesh bends continuously at wall / ground corners, so local normals did not stop it).
+
+| | fisheye, old refine | fisheye, new refine | views + parts, new refine |
+|---|---|---|---|
+| labelled texels | 75 % | 67 % | 71 % |
+| objects | 88 | 89 | 71 |
+| up-facing texels labelled wall | 6.9 % | 1.1 % | 5.8 % |
+| vertical texels labelled ground | 2.8 % | 0.5 % | 0.6 % |
+| online ms per keyframe | 356 | 356 | 1270 (discovery 830) |
+
+Views + parts: windows near the path are tight separate objects with the right class, signs and
+bushes separate, walls no longer bleed into windows; the door is mostly unlabelled; windows on
+distant facades stay part of the facade; the wall objects still hold some ground from raw objects
+that already span both. Discovery every 2nd use of each view: 1160 ms, 56 % → 77 % labelled.
+Next: cheaper discovery (fewer seeds inside large masks), classes after refinement.
+
 ## 4. Implementation order
 
 1. **`InstanceLayer` + integrator, no association** (3.1). Feed ground-truth instance images with

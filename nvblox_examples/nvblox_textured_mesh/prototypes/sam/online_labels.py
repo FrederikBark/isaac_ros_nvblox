@@ -67,10 +67,15 @@ def main():
     ap.add_argument("--max_crops", type=int, default=8, help="crops per keyframe (objects whose view improves most)")
     ap.add_argument("--min_view", type=int, default=150, help="visible texels of an object for a view")
     ap.add_argument("--persp", default="", help="virtual pinhole views name:yaw:pitch:every,... instead of the fisheye "
-                    "(e.g. c:0:0:1,l:-70:0:2,r:70:0:2,d:0:60:2); every = on every n-th keyframe")
+                    "(e.g. f:0:55:1,l:-60:40:2:2); every = on every n-th keyframe, optional 5th field: discovery on every n-th use of the view")
     ap.add_argument("--persp_size", type=int, default=1024, help="view size in px (SAM2 works at 1024)")
     ap.add_argument("--persp_fov", type=float, default=90.0)
     ap.add_argument("--persp_min_valid", type=float, default=0.3, help="skip a view with less image / non-robot area")
+    ap.add_argument("--parts", action="store_true", help="parts inside large objects (windows in a facade): discovery "
+                    "inside large masks, smaller masks win, parts do not count against or inside the large object's prompt mask")
+    ap.add_argument("--part_share", type=float, default=0.8, help="share of an object inside a prompt mask to be its part")
+    ap.add_argument("--part_size", type=float, default=0.5, help="a part has at most this share of the larger object's size")
+    ap.add_argument("--big_mask", type=float, default=0.08, help="masks above this share of the valid image are large (--parts)")
     ap.add_argument("--gt", default="", help="{object: [classes]} json -> accuracy (object IDs of the same run)")
     a = ap.parse_args()
     import cv2, torch
@@ -123,7 +128,7 @@ def main():
         torch.cuda.synchronize()
         return time.time()
 
-    def label_view(img, cam, rr, valid, tag):
+    def label_view(img, cam, rr, valid, tag, disc_every, view_k):
         """SAM prompts, discovery and votes for one image (fisheye or virtual pinhole view) with camera
         cam and pose row rr; img RGB uint8 H x W x 3, valid robot / image-circle mask H x W."""
         nonlocal next_id
@@ -141,6 +146,7 @@ def main():
         # --- 3. box prompts for known objects
         li = torch.zeros(H * W, dtype=torch.int32, device=dev)     # slot per pixel; slot -> object in slot_obj
         slot_obj = [0]
+        slot_area = [0]
         dbg_boxes = []
         sel = obj > 0
         if sel.any():
@@ -174,13 +180,21 @@ def main():
                     in_m = mk[:, pv[sel]]                                   # B x visible object texels
                     own = o_all[None, :] == oids[sl, None]
                     recall = (in_m & own).sum(1).float() / cnt[cand[sl]].float()
-                    other = (in_m & ~own).sum(1).float() / in_m.sum(1).clamp(min=1).float()
+                    part_t = torch.zeros_like(own)
+                    if a.parts:
+                        # objects mostly inside this mask and much smaller than the prompted one are its parts
+                        # (windows in a facade): they do not count as "other" and stay out of the mask
+                        inside = torch.zeros((len(own), len(ids)), device=dev).index_add_(1, inv, in_m.float())
+                        part = (inside / cnt[None].float() >= a.part_share) & (cnt[None] < a.part_size * cnt[cand[sl], None])
+                        part[torch.arange(len(own), device=dev), cand[sl]] = False
+                        part_t = part[:, inv]
+                    other = (in_m & ~own & ~part_t).sum(1).float() / in_m.sum(1).clamp(min=1).float()
                     acc = (score[:, 0].float() >= a.prompt_score) & (recall >= a.prompt_recall) & (other <= a.prompt_other)
                     if a.grow_px >= 0:
                         # footprint of the object's projected texels, dilated: a mask mostly outside it leaked
                         # (e.g. onto unlabelled wall around a door) -> reject; otherwise clip it, so an object
                         # grows by at most grow_px per view
-                        kk, jj = torch.nonzero(own, as_tuple=True)
+                        kk, jj = torch.nonzero(own | part_t, as_tuple=True)
                         fp = torch.zeros((len(own), H * W), device=dev)
                         fp[kk, pv[sel][jj]] = 1
                         k_ = 2 * a.grow_px + 1
@@ -188,6 +202,13 @@ def main():
                         outside = (mk & ~fp).sum(1).float() / mk.sum(1).clamp(min=1).float()
                         acc &= outside <= a.max_outside
                         mk = mk & fp
+                    if a.parts and part_t.any():
+                        kk, jj = torch.nonzero(part_t, as_tuple=True)
+                        pp = torch.zeros((len(own), H * W), device=dev)
+                        pp[kk, pv[sel][jj]] = 1
+                        pp = torch.nn.functional.max_pool2d(pp.view(-1, 1, H, W), 3, 1, 1).view(len(own), -1) > 0
+                        mk = mk & ~pp
+                        stats["part_pixels_removed"] = stats.get("part_pixels_removed", 0) + int((pp.sum(1) > 0).sum())
                         stats["leak_rejected"] = stats.get("leak_rejected", 0) + int(((outside > a.max_outside) & (score[:, 0].float() >= a.prompt_score)).sum())
                     stats["prompts"] += len(oids[sl])
                     for j in torch.nonzero(acc).squeeze(1).tolist():
@@ -195,18 +216,22 @@ def main():
                     dbg_boxes += [(boxes[sl][j].tolist(), int(oids[sl][j]), bool(acc[j])) for j in range(len(oids[sl]))]
                 for area, m_, o_ in sorted(accepted, key=lambda x: -x[0]):      # small masks over large ones
                     slot_obj.append(o_)
+                    slot_area.append(area)
                     li[m_] = len(slot_obj) - 1
                 stats["accepted"] += len(accepted)
         n_prompt_slots = len(slot_obj)
         t4 = sync(); T["prompts"] += t4 - t3
 
         # --- 4. discovery on uncovered image areas
-        disc = (next_id == 1) or (a.discover_every > 0 and stats["keyframes"] % a.discover_every == 0)
+        disc = (next_id == 1) or (disc_every > 0 and view_k % disc_every == 0)
         if disc:
             seen = torch.zeros(H * W, dtype=torch.float32, device=dev)
             seen[pv] = 1
             seen = torch.nn.functional.max_pool2d(seen.view(1, 1, H, W), 5, stride=1, padding=2).view(-1) > 0
-            covered = torch.nn.functional.max_pool2d((li > 0).float().view(1, 1, H, W), 9, stride=1, padding=4).view(-1) > 0
+            n_valid = float(valid.sum())
+            # with --parts, masks of large objects (facades) do not block discovery: parts can be found inside
+            big = torch.tensor([a.parts and ar_ > a.big_mask * n_valid for ar_ in slot_area], device=dev)
+            covered = torch.nn.functional.max_pool2d(((li > 0) & ~big[li]).float().view(1, 1, H, W), 9, stride=1, padding=4).view(-1) > 0
             free = seen & ~covered & valid.view(-1)
             if free.float().mean() >= a.min_uncovered:
                 gx = ((torch.arange(a.grid, device=dev) + 0.5) / a.grid)
@@ -247,7 +272,12 @@ def main():
                     stats["discovered"] += len(M)
                     for j in torch.argsort(M.sum(1), descending=True).tolist():
                         slot_obj.append(-1)                  # object decided by association
-                        li[M[j] & (li == 0)] = len(slot_obj) - 1
+                        area_j = float(M[j].sum())
+                        # a part replaces a large object's mask only if it is much smaller than it
+                        over = (li == 0) | (big[li] & (area_j < a.part_size * torch.tensor(slot_area, device=dev)[li].float()))
+                        li[M[j] & over] = len(slot_obj) - 1
+                        slot_area.append(area_j)
+                        big = torch.cat([big, torch.zeros(1, dtype=torch.bool, device=dev)])
         t5 = sync(); T["discovery"] += t5 - t4
 
         # --- 5. votes
@@ -330,12 +360,14 @@ def main():
     # virtual pinhole views: name:yaw:pitch:every (degrees; yaw > 0 right, pitch > 0 down in the fisheye frame)
     pviews = []
     for i, s in enumerate(v for v in a.persp.split(",") if v.strip()):
-        name, yaw, pitch, every = s.split(":")
+        f_ = s.split(":")
+        name, yaw, pitch, every = f_[:4]
+        dev_ = int(f_[4]) if len(f_) > 4 else a.discover_every
         cy_, sy_ = np.cos(np.radians(float(yaw))), np.sin(np.radians(float(yaw)))
         cp_, sp_ = np.cos(np.radians(float(pitch))), np.sin(np.radians(float(pitch)))
         Ry = np.array([[cy_, 0, sy_], [0, 1, 0], [-sy_, 0, cy_]])
         Rx = np.array([[1, 0, 0], [0, cp_, sp_], [0, -sp_, cp_]])
-        pviews.append(dict(name=name, Rv=Ry @ Rx, every=int(every), offset=i, grid=None))
+        pviews.append(dict(name=name, Rv=Ry @ Rx, every=int(every), disc_every=dev_, offset=i, grid=None))
     S = a.persp_size
     fp_ = (S / 2) / np.tan(np.radians(a.persp_fov) / 2)
     pin = dict(model="pinhole", fx=fp_, fy=fp_, cx=(S - 1) / 2, cy=(S - 1) / 2, W=S, H=S)
@@ -374,7 +406,7 @@ def main():
         if not pviews:
             img = cv2.cvtColor(cv2.resize(img_full, None, fx=a.scale, fy=a.scale, interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2RGB)
             H, W = img.shape[:2]
-            jobs.append((img, P.kf_camera(r, W / int(r["width"])), r, half_valid(r, W, H), f"{r['id']}"))
+            jobs.append((img, P.kf_camera(r, W / int(r["width"])), r, half_valid(r, W, H), f"{r['id']}", a.discover_every, k))
         else:
             Hf, Wf = img_full.shape[:2]
             camf = P.kf_camera(r, 1.0)
@@ -399,8 +431,9 @@ def main():
                 img_v = img_v.clamp(0, 255).byte().permute(1, 2, 0).cpu().numpy()
                 Rw = R0 @ v["Rv"]
                 rr = dict(r); rr.update({f"r{i}{j}": Rw[i, j] for i in range(3) for j in range(3)})
-                jobs.append((img_v, pin, rr, valid, f"{r['id']}_{v['name']}"))
-                view_count[v["name"]] = view_count.get(v["name"], 0) + 1
+                vk = view_count.get(v["name"], 0)
+                jobs.append((img_v, pin, rr, valid, f"{r['id']}_{v['name']}", v["disc_every"], vk))
+                view_count[v["name"]] = vk + 1
         T["load"] += time.time() - t
         for job in jobs:
             vis, pv = label_view(*job)
