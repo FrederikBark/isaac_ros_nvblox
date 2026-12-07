@@ -66,6 +66,11 @@ def main():
     ap.add_argument("--views", type=int, default=3, help="views kept per object for the class")
     ap.add_argument("--max_crops", type=int, default=8, help="crops per keyframe (objects whose view improves most)")
     ap.add_argument("--min_view", type=int, default=150, help="visible texels of an object for a view")
+    ap.add_argument("--persp", default="", help="virtual pinhole views name:yaw:pitch:every,... instead of the fisheye "
+                    "(e.g. c:0:0:1,l:-70:0:2,r:70:0:2,d:0:60:2); every = on every n-th keyframe")
+    ap.add_argument("--persp_size", type=int, default=1024, help="view size in px (SAM2 works at 1024)")
+    ap.add_argument("--persp_fov", type=float, default=90.0)
+    ap.add_argument("--persp_min_valid", type=float, default=0.3, help="skip a view with less image / non-robot area")
     ap.add_argument("--gt", default="", help="{object: [classes]} json -> accuracy (object IDs of the same run)")
     a = ap.parse_args()
     import cv2, torch
@@ -118,26 +123,16 @@ def main():
         torch.cuda.synchronize()
         return time.time()
 
-    for r in rows:
-        t = time.time()
-        img_full = cv2.imread(f"{a.keyframes}/{r['image_file']}")
-        img = img_full
-        img = cv2.cvtColor(cv2.resize(img, None, fx=a.scale, fy=a.scale, interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2RGB)
+    def label_view(img, cam, rr, valid, tag):
+        """SAM prompts, discovery and votes for one image (fisheye or virtual pinhole view) with camera
+        cam and pose row rr; img RGB uint8 H x W x 3, valid robot / image-circle mask H x W."""
+        nonlocal next_id
         H, W = img.shape[:2]
-        cam = P.kf_camera(r, W / int(r["width"]))
-        mname = r.get("mask_file") or ""
-        valid = mask_cache.get(mname)
-        if valid is None:
-            m = src.mask(r)
-            valid = torch.ones((H, W), dtype=torch.bool, device=dev) if m is None else torch.from_numpy(
-                cv2.resize(m, (W, H), interpolation=cv2.INTER_NEAREST) > 0).to(dev)
-            if len(mask_cache) < 32:
-                mask_cache[mname] = valid
-        t1 = time.time(); T["load"] += t1 - t
+        t1 = time.time()
         with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
             pred.set_image(img)
         t2 = sync(); T["encode"] += t2 - t1
-        vis, pix = LB.visible(pos_t, nrm_t, r, cam, W, H, valid, a.max_dist, cos_max)
+        vis, pix = LB.visible(pos_t, nrm_t, rr, cam, W, H, valid, a.max_dist, cos_max)
         seen_n[vis] += 1
         pv = pix[vis]
         obj = torch.where((w1[vis] >= 1) & (w1[vis] > w2[vis]), id1[vis], 0).long()
@@ -279,7 +274,22 @@ def main():
             mm = g_of > 0
             LB.vote(id1, w1, id2, w2, vv_[mm], g_of[mm])
         t6 = sync(); T["vote"] += t6 - t5
-        if a.classify:
+        if a.debug_every and stats['keyframes'] % a.debug_every == 0:
+            import colorsys
+            lab = li.view(H, W).cpu().numpy()
+            over = img.copy()
+            for s_ in np.unique(lab[lab > 0]):
+                o_ = slot_obj[s_]
+                col = np.array(colorsys.hsv_to_rgb((o_ * 0.618034) % 1.0, 0.75, 0.95)) * 255 if o_ > 0 else np.array([255, 255, 255])
+                m_ = lab == s_
+                over[m_] = (0.45 * over[m_] + 0.55 * col).astype(np.uint8)
+            for bx, o_, ok_ in dbg_boxes:
+                cv2.rectangle(over, (int(bx[0]), int(bx[1])), (int(bx[2]), int(bx[3])), (0, 255, 0) if ok_ else (255, 0, 0), 2)
+            cv2.imwrite(f"{a.out}/debug/{tag}.jpg", cv2.cvtColor(np.hstack([img, over]), cv2.COLOR_RGB2BGR))
+        return vis, pv
+
+    def classify_kf(r, img_full, vis, pv, W, H):
+            t6 = sync()
             # --- 6. views for the classes: objects (confirmed votes) in this keyframe whose view beats their worst kept one
             oc = torch.where((w1[vis] >= 2) & (w1[vis] > w2[vis]), id1[vis], 0).long()
             sc_ = oc > 0
@@ -317,20 +327,95 @@ def main():
                         lst.append((score[j], f_)); lst.sort(key=lambda x: -x[0]); del lst[a.views:]
                     stats["crops"] += 2 * len(cand)
             T["classify"] += sync() - t6
+    # virtual pinhole views: name:yaw:pitch:every (degrees; yaw > 0 right, pitch > 0 down in the fisheye frame)
+    pviews = []
+    for i, s in enumerate(v for v in a.persp.split(",") if v.strip()):
+        name, yaw, pitch, every = s.split(":")
+        cy_, sy_ = np.cos(np.radians(float(yaw))), np.sin(np.radians(float(yaw)))
+        cp_, sp_ = np.cos(np.radians(float(pitch))), np.sin(np.radians(float(pitch)))
+        Ry = np.array([[cy_, 0, sy_], [0, 1, 0], [-sy_, 0, cy_]])
+        Rx = np.array([[1, 0, 0], [0, cp_, sp_], [0, -sp_, cp_]])
+        pviews.append(dict(name=name, Rv=Ry @ Rx, every=int(every), offset=i, grid=None))
+    S = a.persp_size
+    fp_ = (S / 2) / np.tan(np.radians(a.persp_fov) / 2)
+    pin = dict(model="pinhole", fx=fp_, fy=fp_, cx=(S - 1) / 2, cy=(S - 1) / 2, W=S, H=S)
+    fmask_cache = {}
+
+    def view_grid(v, camf, Wf, Hf):
+        """grid_sample grid (fisheye pixels of every view pixel) and the in-image mask; same intrinsics for
+        all keyframes, so computed once per view."""
+        if v["grid"] is None:
+            g = torch.arange(S, device=dev).float()
+            gy, gx = torch.meshgrid((g - pin["cy"]) / fp_, (g - pin["cx"]) / fp_, indexing="ij")
+            rays = torch.stack([gx, gy, torch.ones_like(gx)], -1).view(-1, 3) @ torch.from_numpy(v["Rv"].T.astype(np.float32)).to(dev)
+            u, w, ok, _ = P.project(camf, rays, xp=torch)
+            ok &= (u >= 0) & (u <= Wf - 1) & (w >= 0) & (w <= Hf - 1)
+            v["grid"] = torch.stack([(u + 0.5) / Wf * 2 - 1, (w + 0.5) / Hf * 2 - 1], -1).view(1, S, S, 2)
+            v["inside"] = ok.view(S, S)
+        return v["grid"], v["inside"]
+
+    def half_valid(r, W, H):
+        mname = r.get("mask_file") or ""
+        valid = mask_cache.get(mname)
+        if valid is None:
+            m = src.mask(r)
+            valid = torch.ones((H, W), dtype=torch.bool, device=dev) if m is None else torch.from_numpy(
+                cv2.resize(m, (W, H), interpolation=cv2.INTER_NEAREST) > 0).to(dev)
+            if len(mask_cache) < 32:
+                mask_cache[mname] = valid
+        return valid
+
+    view_count = {}
+    for r in rows:
+        t = time.time()
+        img_full = cv2.imread(f"{a.keyframes}/{r['image_file']}")
+        k = stats["keyframes"]
+        jobs = []
+        if not pviews:
+            img = cv2.cvtColor(cv2.resize(img_full, None, fx=a.scale, fy=a.scale, interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2RGB)
+            H, W = img.shape[:2]
+            jobs.append((img, P.kf_camera(r, W / int(r["width"])), r, half_valid(r, W, H), f"{r['id']}"))
+        else:
+            Hf, Wf = img_full.shape[:2]
+            camf = P.kf_camera(r, 1.0)
+            img_t = torch.from_numpy(cv2.cvtColor(img_full, cv2.COLOR_BGR2RGB)).to(dev).permute(2, 0, 1)[None].float()
+            mname = r.get("mask_file") or ""
+            fm = fmask_cache.get(mname)
+            if fm is None:
+                m = src.mask(r)
+                fm = torch.ones((1, 1, Hf, Wf), device=dev) if m is None else torch.from_numpy((m > 0).astype(np.float32)).to(dev)[None, None]
+                if len(fmask_cache) < 8:
+                    fmask_cache[mname] = fm
+            R0, t0_ = P.kf_pose(r)
+            for v in pviews:
+                if (k + v["offset"]) % v["every"]:
+                    continue
+                grid, inside = view_grid(v, camf, Wf, Hf)
+                valid = (torch.nn.functional.grid_sample(fm, grid, mode="nearest", align_corners=False)[0, 0] > 0.5) & inside
+                if valid.float().mean() < a.persp_min_valid:
+                    stats["views_skipped"] = stats.get("views_skipped", 0) + 1
+                    continue
+                img_v = torch.nn.functional.grid_sample(img_t, grid, mode="bilinear", align_corners=False)[0]
+                img_v = img_v.clamp(0, 255).byte().permute(1, 2, 0).cpu().numpy()
+                Rw = R0 @ v["Rv"]
+                rr = dict(r); rr.update({f"r{i}{j}": Rw[i, j] for i in range(3) for j in range(3)})
+                jobs.append((img_v, pin, rr, valid, f"{r['id']}_{v['name']}"))
+                view_count[v["name"]] = view_count.get(v["name"], 0) + 1
+        T["load"] += time.time() - t
+        for job in jobs:
+            vis, pv = label_view(*job)
+        if a.classify:
+            if pviews:   # crops come from the fisheye: its visibility at the label scale
+                t_ = time.time()
+                W, H = int(int(r["width"]) * a.scale), int(int(r["height"]) * a.scale)
+                vis, pix = LB.visible(pos_t, nrm_t, r, P.kf_camera(r, a.scale), W, H, half_valid(r, W, H), a.max_dist, cos_max)
+                pv = pix[vis]
+                T["visibility"] += sync() - t_
+            else:
+                H, W = jobs[0][0].shape[:2]
+            classify_kf(r, img_full, vis, pv, W, H)
         stats["keyframes"] += 1
         k = stats["keyframes"]
-        if a.debug_every and k % a.debug_every == 0:
-            import colorsys
-            lab = li.view(H, W).cpu().numpy()
-            over = img.copy()
-            for s_ in np.unique(lab[lab > 0]):
-                o_ = slot_obj[s_]
-                col = np.array(colorsys.hsv_to_rgb((o_ * 0.618034) % 1.0, 0.75, 0.95)) * 255 if o_ > 0 else np.array([255, 255, 255])
-                m_ = lab == s_
-                over[m_] = (0.45 * over[m_] + 0.55 * col).astype(np.uint8)
-            for bx, o_, ok_ in dbg_boxes:
-                cv2.rectangle(over, (int(bx[0]), int(bx[1])), (int(bx[2]), int(bx[3])), (0, 255, 0) if ok_ else (255, 0, 0), 2)
-            cv2.imwrite(f"{a.out}/debug/{r['id']}.jpg", cv2.cvtColor(np.hstack([img, over]), cv2.COLOR_RGB2BGR))
         if k % 25 == 0:
             print(f"{k} keyframes, {next_id - 1} objects, ms per keyframe: " +
                   ", ".join(f"{q} {1000 * s / k:.0f}" for q, s in T.items()) +
@@ -341,6 +426,8 @@ def main():
     print(f"done: {stats}; {len(final)} objects with >= {a.min_object} texels; labelled texels {np.mean(label > 0):.2f}; "
           "ms per keyframe: " + ", ".join(f"{q} {1000 * s / k:.0f}" for q, s in T.items()) +
           f" (total {1000 * sum(T.values()) / k:.0f}); GPU peak {torch.cuda.max_memory_allocated() / 2**20:.0f} MiB", flush=True)
+    if pviews:
+        print("views per keyframe:", {n_: round(c_ / k, 2) for n_, c_ in view_count.items()}, flush=True)
     LB.write_labels(label, chunks, a.export, a.out)
     np.savez_compressed(f"{a.out}/state.npz", id1=id1.cpu().numpy(), w1=w1.cpu().numpy(), id2=id2.cpu().numpy(),
                         w2=w2.cpu().numpy(), seen=seen_n.cpu().numpy(), masked=masked_n.cpu().numpy(), label=label)
