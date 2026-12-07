@@ -216,58 +216,123 @@ def cleanup_chunked(v, f, chunk_size, margin, min_component, workers, keys=None)
 
 
 # --------------------------------------------------------------------------------- 2 smoothing
+def gpu_budget(gpu_gb):
+    """Caps torch's allocator at gpu_gb; returns the cap in bytes."""
+    import torch
+    total = torch.cuda.get_device_properties(0).total_memory
+    torch.cuda.set_per_process_memory_fraction(min(1.0, gpu_gb * 2**30 / total))
+    return int(min(gpu_gb * 2**30, total))
+
+
+def gpu_step(name, budget_gb, fn, *args, **kw):
+    """Runs a GPU step; an allocation beyond the --gpu_gb cap becomes a readable error (torch's own OOM
+    message queries NVML, which fails with an INTERNAL ASSERT when driver and library versions differ)."""
+    import torch
+    try:
+        return fn(*args, **kw)
+    except (torch.OutOfMemoryError, RuntimeError) as e:
+        msg = str(e)
+        if "out of memory" not in msg.lower() and "NVML" not in msg and "CUDACachingAllocator" not in msg:
+            raise
+        peak = torch.cuda.max_memory_allocated() / 2**30
+        raise RuntimeError(f"{name}: GPU memory budget exceeded (--gpu_gb {budget_gb}, peak allocated {peak:.2f} GB "
+                           f"before the failing allocation); raise --gpu_gb or free GPU memory") from None
+
+
 def smooth_two_step_gpu(v, f, steps, normal_thr_deg=60.0, normal_iters=20, fit_iters=20, gpu_gb=3.0):
     """Two-step smoothing (Belyaev / Ohtake, as vcg Smooth::VertexCoordPasoDoble, MeshLab's
     "two step smoothing") on the GPU: per step, `normal_iters` x average every face normal with
     the normals of the faces sharing a vertex, weighted (cos - cos(thr))^2 within thr; then
     `fit_iters` x move every vertex towards the planes of its faces (barycenter, smoothed normal).
-    Deterministic (segment sums, no atomics). tunnel_loop, 1.9 M faces: 2.5 s, ~3 GB GPU."""
+    Deterministic (segment sums, no atomics). The face neighbourhoods are built and processed in
+    chunks sized from gpu_gb (tunnel_loop, 1.9 M faces: ~2.5 s; persistent ~25 bytes per face-face
+    pair + ~150 bytes per face)."""
     import torch
     dev = "cuda"
-    total = torch.cuda.get_device_properties(0).total_memory
-    torch.cuda.set_per_process_memory_fraction(min(1.0, gpu_gb * 2**30 / total))
+    budget = gpu_budget(gpu_gb)
     sigma = max(0.0, float(np.cos(np.radians(normal_thr_deg))))
     V = torch.from_numpy(np.ascontiguousarray(v, np.float64)).to(dev)
     F = torch.from_numpy(np.ascontiguousarray(f, np.int64)).to(dev)
     nf, nv = len(F), len(V)
     # vertex -> incident faces, grouped by vertex
     cv = F.reshape(-1)
-    cf = torch.arange(nf, device=dev).repeat_interleave(3)
     order = torch.argsort(cv, stable=True)
-    vf_v, vf_f = cv[order], cf[order]
+    vf_v = cv[order]
+    vf_f = torch.div(order, 3, rounding_mode="floor")          # = arange(nf).repeat_interleave(3)[order]
+    del order
     deg = torch.bincount(cv, minlength=nv)
     start = torch.cumsum(deg, 0) - deg
-    # face -> faces sharing a vertex with it (unique, itself included), grouped by face
-    c_deg = deg[cv]
-    rep_f = cf.repeat_interleave(c_deg)
-    pos_in = torch.arange(int(c_deg.sum()), device=dev) - torch.repeat_interleave(torch.cumsum(c_deg, 0) - c_deg, c_deg)
-    rep_g = vf_f[start[cv].repeat_interleave(c_deg) + pos_in]
-    key = torch.unique(rep_f * nf + rep_g)
-    del rep_f, rep_g, pos_in, c_deg, cf, order
-    pf, pg = key // nf, key % nf
-    del key
-    ff_len = torch.bincount(pf, minlength=nf)
+
+    def pairs_per_chunk(bytes_per_pair):
+        free = budget - torch.cuda.memory_allocated()
+        return max(1 << 18, int(0.35 * free / bytes_per_pair))
+
+    # face -> faces sharing a vertex with it (unique, itself included), grouped by face, in face chunks
+    raw = torch.cumsum(deg[F].sum(1), 0)                       # pairs before deduplication, cumulative
+    E = pairs_per_chunk(56)
+    ff_len = torch.zeros(nf, dtype=torch.long, device=dev)
+    pg_parts = []
+    a_ = 0
+    while a_ < nf:
+        base = int(raw[a_ - 1]) if a_ else 0
+        b_ = min(nf, max(a_ + 1, int(torch.searchsorted(raw, base + E, right=True))))
+        Fc = F[a_:b_].reshape(-1)
+        c_deg = deg[Fc]
+        rep_f = torch.arange(a_, b_, device=dev).repeat_interleave(3).repeat_interleave(c_deg)
+        pos_in = torch.arange(int(c_deg.sum()), device=dev) - torch.repeat_interleave(torch.cumsum(c_deg, 0) - c_deg, c_deg)
+        rep_g = vf_f[start[Fc].repeat_interleave(c_deg) + pos_in]
+        key = torch.unique(rep_f * nf + rep_g)
+        del rep_f, rep_g, pos_in, c_deg, Fc
+        ff_len[a_:b_] = torch.bincount(torch.div(key, nf, rounding_mode="floor") - a_, minlength=b_ - a_)
+        pg_parts.append((key % nf).int())
+        del key
+        a_ = b_
+    pg = torch.cat(pg_parts)
+    del pg_parts, raw
+    ff_end = torch.cumsum(ff_len, 0)
     vf_len = deg[deg > 0]
     used_v = torch.nonzero(deg > 0).squeeze(1)
+    vf_end = torch.cumsum(vf_len, 0)
+
+    def chunks(ends, per):
+        """[a, b) item ranges with at most `per` pairs each (ends: cumulative pair counts)."""
+        out, a0, n_ = [], 0, len(ends)
+        while a0 < n_:
+            base = int(ends[a0 - 1]) if a0 else 0
+            b0 = min(n_, max(a0 + 1, int(torch.searchsorted(ends, base + per, right=True))))
+            out.append((a0, b0, base, int(ends[b0 - 1])))
+            a0 = b0
+        return out
+    face_chunks = chunks(ff_end, pairs_per_chunk(64))
+    vert_chunks = chunks(vf_end, pairs_per_chunk(120))
     for _ in range(steps):
         N = torch.cross(V[F[:, 1]] - V[F[:, 0]], V[F[:, 2]] - V[F[:, 0]], dim=1).float()
         N = N / N.norm(dim=1, keepdim=True).clamp(min=1e-30)
         for _ in range(normal_iters):
-            Ng = N[pg]
-            cosang = (N[pf] * Ng).sum(1).clamp(1e-4, 1.0)
-            w = torch.where(cosang >= sigma, (cosang - sigma) ** 2, 0.0)
-            S = torch.segment_reduce(Ng * w[:, None], "sum", lengths=ff_len, axis=0)
-            N = S / S.norm(dim=1, keepdim=True).clamp(min=1e-30)
-            del Ng, cosang, w, S
+            Nn = torch.empty_like(N)
+            for a0, b0, s0, e0 in face_chunks:
+                Ng = N[pg[s0:e0]]
+                pf = torch.arange(a0, b0, device=dev).repeat_interleave(ff_len[a0:b0])
+                cosang = (N[pf] * Ng).sum(1).clamp(1e-4, 1.0)
+                w = torch.where(cosang >= sigma, (cosang - sigma) ** 2, 0.0)
+                S = torch.segment_reduce(Ng * w[:, None], "sum", lengths=ff_len[a0:b0], axis=0)
+                Nn[a0:b0] = S / S.norm(dim=1, keepdim=True).clamp(min=1e-30)
+                del Ng, pf, cosang, w, S
+            N = Nn
         Nd = N.double()
         for _ in range(fit_iters):
             bc = V[F].mean(1)
-            Nf = Nd[vf_f]
-            d = (Nf * (bc[vf_f] - V[vf_v])).sum(1, keepdim=True)
-            S = torch.segment_reduce(Nf * d, "sum", lengths=vf_len, axis=0)
+            S = torch.empty((len(used_v), 3), dtype=torch.float64, device=dev)
+            for a0, b0, s0, e0 in vert_chunks:
+                fi = vf_f[s0:e0]
+                Nf = Nd[fi]
+                d = (Nf * (bc[fi] - V[vf_v[s0:e0]])).sum(1, keepdim=True)
+                S[a0:b0] = torch.segment_reduce(Nf * d, "sum", lengths=vf_len[a0:b0], axis=0)
+                del fi, Nf, d
             V = V.index_copy(0, used_v, V[used_v] + S / vf_len[:, None].double())
+            del bc, S
     out = V.cpu().numpy()
-    del V, F, pf, pg, vf_v, vf_f
+    del V, F, pg, vf_v, vf_f
     torch.cuda.empty_cache()
     return out
 
@@ -586,14 +651,24 @@ def bake(pos, nrm, keyframes, source, work, gpu_gb, max_angle=75.0, max_dist=30.
     import cv2
     import torch
     dev = "cuda"
-    total = torch.cuda.get_device_properties(0).total_memory
-    torch.cuda.set_per_process_memory_fraction(min(1.0, gpu_gb * 2**30 / total))
-    pos_t = torch.from_numpy(pos).to(dev)
-    nrm_t = torch.from_numpy(nrm).to(dev)
+    budget = gpu_budget(gpu_gb)
     n = len(pos)
     n_color = n if n_color is None else n_color
+    # memory: per texel position + normal (24 bytes), per colored texel accumulator, weight and the
+    # consensus reference (28 bytes), per keyframe the candidate texel indices (8 bytes per texel) and the
+    # image (float) + border map + depth (~20 bytes per pixel); of the rest 30 % for the working chunk
+    # (~160 bytes per texel of a chunk), 45 % for the caches (depth maps, border maps, first-pass
+    # samples), 25 % headroom
+    px = max((int(r["width"]) * int(r["height"]) for r in keyframes), default=0)
+    fixed = 24 * n + 28 * n_color + 8 * n + 20 * px + torch.cuda.memory_allocated()
+    spare = budget - fixed
+    if spare < 0.3 * budget:
+        raise RuntimeError(f"bake: {n} texels need ~{fixed / 2**30:.2f} GB of fixed GPU memory, too much for "
+                           f"--gpu_gb {gpu_gb} (at least {fixed / 0.7 / 2**30:.1f} GB); raise --gpu_gb or --texel_size")
+    pos_t = torch.from_numpy(pos).to(dev)
+    nrm_t = torch.from_numpy(nrm).to(dev)
     cos_max = float(np.cos(np.radians(max_angle)))
-    CH = 4_000_000
+    CH = int(min(4_000_000, max(250_000, 0.3 * spare / 160)))
     if groups is None:
         groups = [n]
     offs = np.cumsum([0] + list(groups))
@@ -635,7 +710,9 @@ def bake(pos, nrm, keyframes, source, work, gpu_gb, max_angle=75.0, max_dist=30.
     depth_cache = {}        # keyframe id -> splatted depth (float16, GPU), reused by the consensus pass
     border_cache = {}       # mask file -> distance to the masked region (static masks repeat)
     depth_bytes = [0]
-    depth_budget = 0.6e9    # bytes of cached depth maps on the GPU
+    depth_budget = min(0.6e9, 0.15 * spare)    # bytes of cached depth maps on the GPU
+    border_budget = min(0.75e9, 0.1 * spare)   # bytes of cached border distance maps
+    border_bytes = [0]
 
     def splat_depth(cam, Rt, tt, sp):
         Wf, Hf = cam["W"], cam["H"]
@@ -703,7 +780,7 @@ def bake(pos, nrm, keyframes, source, work, gpu_gb, max_angle=75.0, max_dist=30.
     # (bit-identical to recomputing them); keyframes beyond the budget are decoded again
     samples = {}
     sample_bytes = [0]
-    sample_budget = 0.25 * gpu_gb * 2**30 if consensus_sigma > 0 else 0
+    sample_budget = min(0.25 * gpu_gb * 2**30, 0.2 * spare) if consensus_sigma > 0 else 0
 
     def add(acc, wsum, gi, col, wgt, ref):
         if ref is not None:
@@ -746,17 +823,19 @@ def bake(pos, nrm, keyframes, source, work, gpu_gb, max_angle=75.0, max_dist=30.
             if bd_t is None:
                 valid = (mask > 0) if mask is not None else np.ones((Hf, Wf), bool)
                 bd_t = torch.from_numpy(cv2.distanceTransform(valid.astype(np.uint8), cv2.DIST_L2, 5)).to(dev)
-                if len(border_cache) < 64:
+                if border_bytes[0] + bd_t.numel() * 4 <= border_budget:
                     border_cache[mkey] = bd_t
+                    border_bytes[0] += bd_t.numel() * 4
             if depth_mode == "gpu":
+                # depth is always rounded to float16 (as cached; 1.6 cm at 30 m, far below the occlusion
+                # tolerance), so the result does not depend on which keyframes fit into the cache (--gpu_gb)
                 zb = depth_cache.get(r["id"])
                 if zb is None:
-                    zb = splat_depth(cam, Rt, tt, sp)
+                    zb = splat_depth(cam, Rt, tt, sp).half()
                     if depth_bytes[0] + zb.numel() * 2 <= depth_budget:
-                        depth_cache[r["id"]] = zb.half()
+                        depth_cache[r["id"]] = zb
                         depth_bytes[0] += zb.numel() * 2
-                else:
-                    zb = zb.float()
+                zb = zb.float()
             else:
                 zb = torch.from_numpy(np.load(f"{work}/depth/{r['id']}.npy").astype(np.float32)).to(dev)
             Hd, Wd = zb.shape
@@ -978,7 +1057,7 @@ def main(argv=None):
                     help="two-step smoothing on the GPU (torch, ~10x faster, smoother) or with MeshLab")
     ap.add_argument("--min_component", type=float, default=0.25, help="m; smaller fragments are dropped")
     ap.add_argument("--jpeg_quality", type=int, default=85)
-    ap.add_argument("--gpu_gb", type=float, default=3.0, help="GPU memory cap of the bake (torch)")
+    ap.add_argument("--gpu_gb", type=float, default=3.0, help="GPU memory cap (torch) of the smoothing and the bake")
     ap.add_argument("--workers", type=int, default=6)
     ap.add_argument("--depth", choices=["gpu", "cpu"], default="gpu",
                     help="occlusion depth: splatted from the texels on the GPU (fast) or rasterized "
@@ -1072,7 +1151,7 @@ def main(argv=None):
         v_raw = v
         if a.smoothing_steps > 0:
             if a.smoothing == "gpu":
-                v = smooth_two_step_gpu(v, f, a.smoothing_steps, gpu_gb=a.gpu_gb)
+                v = gpu_step("smoothing", a.gpu_gb, smooth_two_step_gpu, v, f, a.smoothing_steps, gpu_gb=a.gpu_gb)
             else:
                 if prev or a.mode == "chunked":
                     import pymeshlab as ml
@@ -1127,7 +1206,7 @@ def main(argv=None):
             progress("depth", done=len(keyframes), of=len(keyframes))
         pos = np.concatenate([t[1] for _, t in color] + [t[1] for t in occ])
         nrm = np.concatenate([t[2] for _, t in color] + [t[2] for t in occ])
-        rgb = bake(pos, nrm, keyframes, source, work, a.gpu_gb, depth_mode=a.depth,
+        rgb = gpu_step("bake", a.gpu_gb, bake, pos, nrm, keyframes, source, work, a.gpu_gb, depth_mode=a.depth,
                    groups=counts + [len(t[0]) for t in occ], n_color=int(sum(counts)))
         progress("baked", keyframes=len(keyframes), colored=round(float(np.mean(rgb[:, 0] >= 0)), 3))
 

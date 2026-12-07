@@ -39,7 +39,7 @@ textured_mesh_exporter:
     smoothing: gpu                   # gpu (torch, ~3 s for tunnel_loop) | meshlab (CPU, ~25 s)
     min_component: 0.25              # m; smaller fragments are dropped
     jpeg_quality: 85
-    gpu_gb: 3.0                      # GPU memory cap of the texture bake
+    gpu_gb: 3.0                      # GPU memory cap (torch) of the smoothing and the texture bake
     workers: 6                       # CPU processes (chunks: simplification, UV atlas; cleanup in chunked mode)
     mode: global                     # mesh cleanup of the whole mesh at once (one core) or
                                      # chunked: per chunk in `workers` processes (same result)

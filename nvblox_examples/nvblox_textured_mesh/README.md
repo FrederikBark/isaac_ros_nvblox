@@ -92,7 +92,7 @@ dropped (`images_no_mask` in `~/status`), so robot parts do not end up in the te
 |---|---|
 | load PLY (ASCII; binary is faster) | 3 s |
 | cleanup: weld, duplicates, non-manifold, small fragments, small holes (`mode: global`: whole mesh, one core / `chunked`: per chunk + 0.5 m margin, 6 processes) | 7 s / 6 s |
-| two-step smoothing on the GPU (`smoothing: gpu`; MeshLab on the CPU: 25 s) | 3 s |
+| two-step smoothing on the GPU (`smoothing: gpu`; MeshLab on the CPU: 25 s) | 1.5 s |
 | per chunk in 6 processes: simplification to 10 % with locked borders, UV atlas, texels | 11 s |
 | texture bake on the GPU (290 keyframes, consensus pass) | 15 s |
 | **total** | **40–45 s**, GPU peak ~3 GB |
@@ -150,9 +150,18 @@ Borders between kept and rebuilt chunks match exactly (same open edges as a full
 identical). Rebuilt chunks differ from a full export by ~1 grey level in the texture. Kept chunks
 are not re-textured when nearby geometry is only removed (occlusion changes slightly, ~1 grey
 level). Most of the remaining time is loading the mesh and the per-keyframe image decoding of the
-bake. The first bake pass keeps its samples on the GPU (up to a quarter of `gpu_gb`) so the
-consensus pass does not decode the images again. In incremental exports all of them fit,
-in a full export of tunnel_loop about an eighth.
+bake. The first bake pass keeps its samples on the GPU (up to a fifth of the memory left after the
+per-texel arrays) so the consensus pass does not decode the images again. In incremental exports
+all of them fit, in a full export of tunnel_loop about an eighth.
+
+GPU memory: `gpu_gb` caps torch's allocations of the smoothing and the bake (the CUDA context,
+~0.3–0.4 GB, comes on top). The smoothing builds its face neighbourhoods in chunks; the bake checks
+first that its per-texel arrays (~60 bytes per texel) leave room, then sizes its working chunk and
+caches (depth maps, border maps, first-pass samples) from the rest, so the texture does not depend
+on `gpu_gb` (bit-identical exports at 0.75 and 3 GB on tunnel_loop: 4.4 M texels, 1.9 M faces after
+cleanup; a smaller budget only costs time: 0.75 GB +15 %). Exceeding the cap ends the pipeline with
+"GPU memory budget exceeded (--gpu_gb ...)" instead of torch's out-of-memory message (which fails
+with an NVML assert when the NVIDIA driver was updated without a reboot).
 
 Background and the comparison of smoothing / simplification variants: `PostMeshColoring.MD`
 (plan item 3) in the repository root.
