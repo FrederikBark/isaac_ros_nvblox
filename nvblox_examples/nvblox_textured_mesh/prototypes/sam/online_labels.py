@@ -93,6 +93,16 @@ def main():
     ap.add_argument("--disc_lowres", action="store_true", help="discovery: filter the masks (IoU, stability) at "
                     "SAM's 256 px before upsampling only the kept ones")
     ap.add_argument("--profile", action="store_true", help="extra timings (GPU syncs)")
+    ap.add_argument("--sam3", default="", help="SAM3 text prompts (comma separated, 'default': sam3_views.DEFAULT_PROMPTS) on "
+                    "the virtual views: instances go before SAM2's discovery, become / extend objects by IoU and vote "
+                    "for their object's class (overrides RADIO)")
+    ap.add_argument("--sam3_views", default="", help="views with SAM3 (names of --persp, default: all)")
+    ap.add_argument("--sam3_every", type=int, default=1, help="SAM3 on every n-th use of a view")
+    ap.add_argument("--sam3_threshold", type=float, default=0.6)
+    ap.add_argument("--sam3_grow_px", type=int, default=2, help="SAM2 prompt masks of objects with SAM3 votes are "
+                    "clipped to their footprint dilated by this (instead of --grow_px): only SAM3 instances extend them")
+    ap.add_argument("--sam3_share", type=float, default=0.5, help="SAM3 class if its votes reach this share of the "
+                    "object's visible texel-views in views with SAM3")
     ap.add_argument("--gt", default="", help="{object: [classes]} json -> accuracy (object IDs of the same run)")
     a = ap.parse_args()
     import cv2, torch
@@ -105,6 +115,14 @@ def main():
     pred = SAM2ImagePredictor(build_sam2(
         "configs/sam2.1/sam2.1_hiera_s.yaml",
         os.path.expanduser("~/ISAAC_ROS_WS/venvs/sam/weights/sam2.1_hiera_small.pt"), device=dev))
+    s3 = None
+    if a.sam3:
+        import sam3_views as S3V
+        s3_prompts = [q.strip() for q in (S3V.DEFAULT_PROMPTS if a.sam3 == "default" else a.sam3).split(",") if q.strip()]
+        s3 = S3V.Sam3(s3_prompts, threshold=a.sam3_threshold)
+        s3_votes = {}        # object -> {prompt index: texel-views}
+        s3_seen = {}         # object -> its visible texel-views in views with SAM3
+        s3_names = set(v for v in a.sam3_views.split(",") if v)
     if a.classify:
         import radio_crops as RCR
         import radio_classes as RC
@@ -132,6 +150,8 @@ def main():
     src = P.KeyframeSource(a.keyframes)
     rows = src.rows[:a.limit] if a.limit else src.rows
     T = dict(load=0.0, encode=0.0, visibility=0.0, prompts=0.0, discovery=0.0, vote=0.0)
+    if a.sam3:
+        T["sam3"] = 0.0
     if a.classify:
         T["classify"] = 0.0
     stats = dict(keyframes=0, matched=0, created=0, dropped=0, prompts=0, accepted=0,
@@ -146,7 +166,7 @@ def main():
         torch.cuda.synchronize()
         return time.time()
 
-    def label_view(img, cam, rr, valid, tag, disc_every, view_k):
+    def label_view(img, cam, rr, valid, tag, disc_every, view_k, vname=""):
         """SAM prompts, discovery and votes for one image (fisheye or virtual pinhole view) with camera
         cam and pose row rr; img RGB uint8 H x W x 3, valid robot / image-circle mask H x W."""
         nonlocal next_id
@@ -216,7 +236,15 @@ def main():
                         fp = torch.zeros((len(own), H * W), device=dev)
                         fp[kk, pv[sel][jj]] = 1
                         k_ = 2 * a.grow_px + 1
+                        fp0 = fp
                         fp = torch.nn.functional.max_pool2d(fp.view(-1, 1, H, W), k_, 1, a.grow_px).view(len(own), -1) > 0
+                        if s3 is not None and s3_votes:
+                            thing = torch.tensor([int(g_) in s3_votes for g_ in oids[sl].tolist()], device=dev)
+                            if thing.any():
+                                k3 = 2 * a.sam3_grow_px + 1
+                                fpt = torch.nn.functional.max_pool2d(fp0[thing].view(-1, 1, H, W), k3, 1, a.sam3_grow_px).view(-1, H * W) > 0
+                                fp[thing] = fpt
+                                stats["sam3_tight_prompts"] = stats.get("sam3_tight_prompts", 0) + int(thing.sum())
                         outside = (mk & ~fp).sum(1).float() / mk.sum(1).clamp(min=1).float()
                         acc &= outside <= a.max_outside
                         mk = mk & fp
@@ -239,6 +267,22 @@ def main():
                 stats["accepted"] += len(accepted)
         n_prompt_slots = len(slot_obj)
         t4 = sync(); T["prompts"] += t4 - t3
+
+        # --- 3b. SAM3 instances (text prompts): before discovery, over the prompt masks (they are associated
+        # by IoU like discovered masks, so an instance continues its object); small instances over large ones
+        slot_cls = {}
+        s3_ran = False
+        if s3 is not None and vname and (not s3_names or vname in s3_names) and view_k % a.sam3_every == 0:
+            inst = s3.instances(img, valid)
+            s3_ran = True
+            for k_, sc_, m_ in sorted(inst, key=lambda x: -int(x[2].sum())):
+                slot_obj.append(-1)
+                slot_area.append(float(m_.sum()))
+                li[m_.view(-1)] = len(slot_obj) - 1
+                slot_cls[len(slot_obj) - 1] = k_
+            stats["sam3_views"] = stats.get("sam3_views", 0) + 1
+            stats["sam3_instances"] = stats.get("sam3_instances", 0) + len(inst)
+            t4b = sync(); T["sam3"] += t4b - t4; t4 = t4b
 
         # --- 4. discovery on uncovered image areas
         disc = (next_id == 1) or (disc_every > 0 and view_k % disc_every == 0)
@@ -351,10 +395,51 @@ def main():
                 # discovered masks: IoU association against the objects of all visible texels
                 cur = torch.where(w1[vv_] >= 1, id1[vv_], 0).long()
                 l_d = torch.where(d_sel, l - n_prompt_slots + 1, 0)
-                g_d, next_id = LB.associate(l_d, cur, next_id, a.iou, a.min_texels, stats)
+                if slot_cls:
+                    # SAM3 instances continue only objects of their own SAM3 class (a tree mask also holds the
+                    # wall seen through the foliage and must not take over the wall object); discovered masks
+                    # only objects without SAM3 votes
+                    sc_l = torch.full((len(slot_obj),), -1, dtype=torch.long, device=dev)
+                    for s_, k_ in slot_cls.items():
+                        sc_l[s_] = k_
+                    kl = sc_l[l]
+                    olut = torch.full((next_id + 1,), -1, dtype=torch.long, device=dev)
+                    for g_, v_ in s3_votes.items():
+                        olut[g_] = max(v_.items(), key=lambda x: x[1])[0]
+                    oc_ = olut[cur]
+                    g_d, next_id = LB.associate(torch.where(kl < 0, l_d, 0), torch.where(oc_ < 0, cur, 0), next_id,
+                                                a.iou, a.min_texels, stats)
+                    for k_ in torch.unique(kl[kl >= 0]).tolist():
+                        g_k, next_id = LB.associate(torch.where(kl == k_, l_d, 0), torch.where(oc_ == k_, cur, 0),
+                                                    next_id, a.iou, a.min_texels, stats)
+                        g_d = torch.where(kl == k_, g_k, g_d)
+                else:
+                    if s3 is not None and s3_votes:
+                        # discovered SAM2 masks do not continue SAM3 objects (a wall mask would grow a door into the wall)
+                        olut = torch.zeros(next_id + 1, dtype=torch.bool, device=dev)
+                        olut[torch.tensor(list(s3_votes), device=dev)] = True
+                        cur = torch.where(olut[cur], 0, cur)
+                    g_d, next_id = LB.associate(l_d, cur, next_id, a.iou, a.min_texels, stats)
                 g_of = torch.where(d_sel, g_d, g_of)
             mm = g_of > 0
             LB.vote(id1, w1, id2, w2, vv_[mm], g_of[mm])
+            if s3_ran:
+                sc_lut = torch.full((len(slot_obj),), -1, dtype=torch.long, device=dev)
+                for s_, k_ in slot_cls.items():
+                    sc_lut[s_] = k_
+                kk_ = sc_lut[l]
+                ss_ = mm & (kk_ >= 0)
+                if ss_.any():
+                    K_ = len(s3.prompts)
+                    pk, pc = torch.unique(g_of[ss_].long() * K_ + kk_[ss_], return_counts=True)
+                    for p_, c_ in zip(pk.tolist(), pc.tolist()):
+                        d_ = s3_votes.setdefault(p_ // K_, {})
+                        d_[p_ % K_] = d_.get(p_ % K_, 0) + c_
+                # visible texel-views per object in this SAM3 view (the denominator of the class share)
+                og = torch.where((w1[vv_] >= 1) & (w1[vv_] > w2[vv_]), id1[vv_], 0).long()
+                gs_, gc_ = torch.unique(og[og > 0], return_counts=True)
+                for g_, c_ in zip(gs_.tolist(), gc_.tolist()):
+                    s3_seen[g_] = s3_seen.get(g_, 0) + c_
         t6 = sync(); T["vote"] += t6 - t5
         if a.debug_every and stats['keyframes'] % a.debug_every == 0:
             import colorsys
@@ -484,7 +569,7 @@ def main():
                 Rw = R0 @ v["Rv"]
                 rr = dict(r); rr.update({f"r{i}{j}": Rw[i, j] for i in range(3) for j in range(3)})
                 vk = view_count.get(v["name"], 0)
-                jobs.append((img_v, pin, rr, valid, f"{r['id']}_{v['name']}", v["disc_every"], vk))
+                jobs.append((img_v, pin, rr, valid, f"{r['id']}_{v['name']}", v["disc_every"], vk, v["name"]))
                 view_count[v["name"]] = vk + 1
         T["load"] += time.time() - t
         for job in jobs:
@@ -532,6 +617,20 @@ def main():
             res[g] = dict(cls=cls, sim=sv, margin=margin, geometry=geo, views=len(views[g]),
                           text_only=[[classes[i], round(v, 4)] for i, v in zip(ti.tolist(), tv.tolist())],
                           texels=int((label == g).sum()))
+        if s3 is not None:
+            # SAM3 class where its instances covered the object often enough
+            n_s3 = 0
+            for g, d in res.items():
+                v_ = s3_votes.get(g)
+                if not v_:
+                    continue
+                k_, c_ = max(v_.items(), key=lambda x: x[1])
+                d["sam3"] = {s3.prompts[q]: c for q, c in v_.items()}
+                d["sam3_share"] = round(c_ / max(s3_seen.get(g, 0), 1), 3)
+                if d["sam3_share"] >= a.sam3_share and s3.prompts[k_] in classes:
+                    d["radio_cls"], d["cls"] = d["cls"], s3.prompts[k_]
+                    n_s3 += 1
+            print(f"SAM3 class for {n_s3} of {len(res)} objects", flush=True)
         json.dump(dict(classes=classes, groups=groups, objects=res), open(f"{a.out}/classes.json", "w"), indent=1)
         vg = sorted(views)
         np.savez(f"{a.out}/view_features.npz", ids=np.array(vg),

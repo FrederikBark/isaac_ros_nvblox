@@ -30,6 +30,51 @@ def view_rotation(yaw, pitch):
     return Ry @ Rx
 
 
+class Sam3:
+    """SAM3 with fixed text prompts: instances(img, valid) -> [(prompt index, score, mask H x W bool, GPU)].
+    The image is encoded once; the text features are computed once at start."""
+
+    def __init__(self, prompts, model="facebook/sam3", threshold=0.5, mask_threshold=0.5, min_px=50, fp16=True, dev="cuda"):
+        from transformers import Sam3Model, Sam3Processor
+        from transformers.modeling_outputs import BaseModelOutputWithPooling
+        self.dt = torch.float16 if fp16 else torch.float32
+        self.dev, self.prompts = dev, list(prompts)
+        self.threshold, self.mask_threshold, self.min_px = threshold, mask_threshold, min_px
+        if model == "random":   # same architecture, random weights: tests the code path, time and memory
+            from transformers import CLIPTokenizerFast, Sam3Config, Sam3ImageProcessor
+            self.proc = Sam3Processor(image_processor=Sam3ImageProcessor(),
+                                      tokenizer=CLIPTokenizerFast.from_pretrained("openai/clip-vit-base-patch32"))
+            self.model = Sam3Model(Sam3Config()).to(self.dt).to(dev).eval()
+        else:
+            self.proc = Sam3Processor.from_pretrained(model)
+            self.model = Sam3Model.from_pretrained(model, torch_dtype=self.dt).to(dev).eval()
+        with torch.inference_mode():
+            self.ti = self.proc(text=self.prompts, return_tensors="pt", padding=True).to(dev)
+            tfa = self.model.get_text_features(input_ids=self.ti.input_ids, attention_mask=self.ti.attention_mask).pooler_output
+            self.tf = [BaseModelOutputWithPooling(pooler_output=tfa[k:k + 1]) for k in range(len(self.prompts))]
+        self.t_encode = self.t_prompts = 0.0
+
+    def instances(self, img, valid=None):
+        found = []
+        torch.cuda.synchronize(); t1 = time.time()
+        with torch.inference_mode():
+            pi = self.proc(images=img, return_tensors="pt").to(self.dev)
+            ve = self.model.get_vision_features(pixel_values=pi.pixel_values.to(self.dt))
+            torch.cuda.synchronize(); t2 = time.time()
+            for k in range(len(self.prompts)):
+                o = self.model(vision_embeds=ve, text_embeds=self.tf[k], attention_mask=self.ti.attention_mask[k:k + 1])
+                res = self.proc.post_process_instance_segmentation(
+                    o, threshold=self.threshold, mask_threshold=self.mask_threshold,
+                    target_sizes=pi.get("original_sizes").tolist())[0]
+                for mk, sc in zip(res["masks"], res["scores"]):
+                    mk = mk.bool() if valid is None else mk.bool() & valid
+                    if int(mk.sum()) > self.min_px:
+                        found.append((k, float(sc), mk))
+        torch.cuda.synchronize(); t3 = time.time()
+        self.t_encode += t2 - t1; self.t_prompts += t3 - t2
+        return found
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("keyframes"); ap.add_argument("out")
@@ -45,25 +90,11 @@ def main():
     ap.add_argument("--mask_threshold", type=float, default=0.5)
     ap.add_argument("--fp16", type=int, default=1)
     a = ap.parse_args()
-    from transformers import Sam3Model, Sam3Processor
     dev = "cuda"
-    dt = torch.float16 if a.fp16 else torch.float32
     os.makedirs(a.out, exist_ok=True)
     t0 = time.time()
-    if a.model == "random":   # same architecture, random weights: tests the code path, time and memory
-        from transformers import CLIPTokenizerFast, Sam3Config, Sam3ImageProcessor
-        proc = Sam3Processor(image_processor=Sam3ImageProcessor(),
-                             tokenizer=CLIPTokenizerFast.from_pretrained("openai/clip-vit-base-patch32"))
-        model = Sam3Model(Sam3Config()).to(dt).to(dev).eval()
-    else:
-        proc = Sam3Processor.from_pretrained(a.model)
-        model = Sam3Model.from_pretrained(a.model, torch_dtype=dt).to(dev).eval()
     prompts = [p.strip() for p in a.prompts.split(",") if p.strip()]
-    with torch.inference_mode():
-        ti = proc(text=prompts, return_tensors="pt", padding=True).to(dev)
-        from transformers.modeling_outputs import BaseModelOutputWithPooling
-        tfa = model.get_text_features(input_ids=ti.input_ids, attention_mask=ti.attention_mask).pooler_output
-        tf = [BaseModelOutputWithPooling(pooler_output=tfa[k:k + 1]) for k in range(len(prompts))]
+    s3 = Sam3(prompts, a.model, a.threshold, a.mask_threshold, fp16=bool(a.fp16))
     print(f"model loaded in {time.time() - t0:.1f} s, GPU {torch.cuda.memory_allocated() / 2**20:.0f} MiB")
     pal = (np.array([colorsys.hsv_to_rgb((i * 0.618034) % 1.0, 0.85, 1.0) for i in range(len(prompts))]) * 255).astype(np.uint8)
 
@@ -100,23 +131,9 @@ def main():
                 continue
             iv = torch.nn.functional.grid_sample(img_t, grid, mode="bilinear", align_corners=False)[0]
             iv = (iv * valid).clamp(0, 255).byte().permute(1, 2, 0).cpu().numpy()
-            torch.cuda.synchronize(); t1 = time.time()
-            with torch.inference_mode():
-                pi = proc(images=iv, return_tensors="pt").to(dev)
-                ve = model.get_vision_features(pixel_values=pi.pixel_values.to(dt))
-                torch.cuda.synchronize(); t2 = time.time()
-                found = []
-                for k, p in enumerate(prompts):
-                    o = model(vision_embeds=ve, text_embeds=tf[k],
-                              attention_mask=ti.attention_mask[k:k + 1])
-                    res = proc.post_process_instance_segmentation(
-                        o, threshold=a.threshold, mask_threshold=a.mask_threshold,
-                        target_sizes=pi.get("original_sizes").tolist())[0]
-                    for mk, sc in zip(res["masks"], res["scores"]):
-                        mk = mk.bool() & valid
-                        if mk.sum() > 50:
-                            found.append((k, float(sc), mk.cpu().numpy()))
-                torch.cuda.synchronize(); t3 = time.time()
+            e0, p0 = s3.t_encode, s3.t_prompts
+            found = [(k, sc, mk.cpu().numpy()) for k, sc, mk in s3.instances(iv, valid)]
+            t1, t2, t3 = 0.0, s3.t_encode - e0, s3.t_encode - e0 + s3.t_prompts - p0
             stats["views"] += 1
             stats["ms_encode"] += 1000 * (t2 - t1); stats["ms_prompts"] += 1000 * (t3 - t2)
             vis = iv.copy()

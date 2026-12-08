@@ -738,6 +738,51 @@ as "door", a dark floor strip as "wall"). The map looks almost the same as with 
 the remaining visible errors are segments, not classes (the door object includes its frame and the
 wall beside it, 463 + 622 = 11.7 m²; the sign object covers wall next to it).
 
+### 3.18 Calibrated camera, SAM3 instances, 3D ground-truth benchmark (2026-12-08)
+
+**Calibration.** Keyframes rewritten with the double sphere intrinsics and the `graph` extrinsics of
+`hector_double_sphere_multi_cam_calibration` (`config/athena/calibration`, `tunnel_loop`): mesh depth
+edges vs image edges in 97 keyframes, median 2.74 -> 2.32 px (intrinsics) -> 1.91 px (+ extrinsics,
+1.7° / 1.7 cm from the URDF). Results in `~/bags/tunnel_loop/results/{kf_coarse15_calib*,calib_mesh,
+textured_export_calib*}`.
+
+**SAM3** (`facebook/sam3` via transformers, `sam3_views.py`; gated checkpoint): 13 text prompts
+(door, window, sign, tree, ...) on the undistorted views, image encoded once, 0.31 s encode + 0.52 s
+prompts per 1024 px view, 2.5 GB. In 2D far better than SAM2 for things: single windows on distant
+facades, doors, signs, cars, persons. `online_labels.py --sam3 default`: instances go into the view's
+masks before SAM2 discovery and over the prompt masks; they continue only objects of their own SAM3
+class (a tree mask holds the wall seen through the foliage), SAM2 prompt masks may not grow SAM3
+objects (`--sam3_grow_px 2`), discovered SAM2 masks do not continue them; class = SAM3 class if its
+votes reach 50 % of the object's visible texel-views in SAM3 views. 2.1 s per keyframe more (all views
+every use), device peak 4.9 GB.
+
+**Benchmark** (`gt_bench.py`, scores the masks = the 3D objects, classes only on the side): polygons
+drawn on 7 renders of the textured export; GT texels = visible in the render, inside the polygon,
+for things within ±0.75 m of their median depth (glass panes are holes in the mesh). 9 things (3
+doors, window, 2 signs, tree, car, bollard) and 13 stuff regions (walls, pavement, tunnel), all
+within 12 m (farther facades are not in the 15 m map). The whole predicted object counts, so growth
+onto the wall lowers precision.
+
+| run | online: found / mean IoU | refined: found / mean IoU | refined: precision / recall |
+|---|---|---|---|
+| SAM2, factory calibration | – | 1 / 0.08 | 0.09 / 0.65 |
+| SAM2, calibrated | 3 / 0.26 | 2 / 0.18 | 0.19 / 0.86 |
+| SAM3 v1 (no growth limits) | 3 / 0.26 | 2 / 0.22 | 0.23 / 0.76 |
+| SAM3 v4 (all rules above) | 3 / 0.28 | 2 / 0.20 | 0.21 / 0.75 |
+
+Per object (online -> refined): car 0.94 everywhere; window 0.52 everywhere online, refinement keeps
+it for SAM2 but shrinks it to 0.14-0.29 with SAM3; red sign 0.60-0.65 online, refinement merges it
+into the wall with SAM2 (0.00) but not with SAM3 (0.63); doors <= 0.04 in every run. Findings:
+- the calibration matters more than the segmenter (0.08 -> 0.18);
+- with this fusion SAM3's better 2D masks barely change the 3D objects; refinement loses more than
+  the segmenter gains (merges: SAM2 sign, SAM3 window);
+- the doors fail on visibility, not on the masks: they are beside the path, the side views look up
+  (camera tilt 55°) and the robot's side plates block the horizontal view to the sides, so a door is
+  seen only obliquely in the front view from afar (SAM3 finds it there, as a sliver). The back
+  wide-angle camera (not in the keyframes yet) would see them after passing.
+Open: the votes per object should keep the evidence (distance, angle, view, modality) for a later
+voting on the refined objects; refinement merges need a per-object check against the GT.
+
 ## 4. Implementation order
 
 1. **`InstanceLayer` + integrator, no association** (3.1). Feed ground-truth instance images with

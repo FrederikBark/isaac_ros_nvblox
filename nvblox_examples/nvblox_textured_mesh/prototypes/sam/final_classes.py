@@ -7,7 +7,8 @@ label_dir (objects.json: per object the class of each crop variant, gated by the
 Rules as in refine_objects.py: wall / ceiling with >= 60 % up-facing texels -> the map's most common
 ground class, ground with >= 60 % vertical -> wall, >= 60 % down-facing -> ceiling, vertical window /
 door / sign objects above --max_thing_m2 -> wall; sky is never assigned (radio_crops.class_groups).
-Objects without a usable view keep the refinement's class.
+Objects without a usable view keep the refinement's class. With --online, objects whose class came from
+SAM3 (online_labels.py --sam3) keep it if the refinement kept it.
 
 out_dir/classes.json   per object: class, source (radio / rule / refine), texels
 out_dir/chunks/...     texels colored by class (render with compare_texel_vertex.py), legend.png
@@ -28,6 +29,8 @@ def main():
     ap.add_argument("--variant", default="combined+geo")
     ap.add_argument("--max_thing_m2", type=float, default=15.0)
     ap.add_argument("--texel_area", type=float, default=0.0004, help="m2 per texel")
+    ap.add_argument("--online", default="", help="online_labels.py --sam3 output: objects whose class came from SAM3 "
+                    "keep it (refined objects keep the ID of an online object)")
     a = ap.parse_args()
     import cv2
     _, pos, nrm, chunks = LB.texels(a.export)
@@ -37,6 +40,9 @@ def main():
     prev = {}
     if os.path.exists(f"{a.labels}/refined.json"):
         prev = {int(g): d["cls"] for g, d in json.load(open(f"{a.labels}/refined.json"))["objects"].items()}
+    sam3 = {}
+    if a.online:
+        sam3 = {int(g): d["cls"] for g, d in json.load(open(f"{a.online}/classes.json"))["objects"].items() if "radio_cls" in d}
     ids, cnt = np.unique(label[label > 0], return_counts=True)
     nz = nrm[:, 2]
     order = np.argsort(label, kind="stable")
@@ -46,7 +52,9 @@ def main():
         z = nz[order[s0:s0 + c]]
         sh = dict(up=float((z > 0.8).mean()), dn=float((z < -0.8).mean()), vt=float((np.abs(z) < 0.35).mean()))
         d = rc["objects"].get(str(g))
-        if d is not None and a.variant in d:
+        if g in sam3 and prev.get(g) == sam3[g]:
+            cls, src = sam3[g], "sam3"
+        elif d is not None and a.variant in d:
             v = d[a.variant]
             cls, src = (v[0] if isinstance(v[0], str) else v[0][0]), "radio"
         else:
