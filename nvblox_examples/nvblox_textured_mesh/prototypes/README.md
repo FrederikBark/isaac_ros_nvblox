@@ -7,6 +7,17 @@ Not installed, not maintained like the package. Most expect the `sam` venv
 and the tunnel_loop results (`~/bags/tunnel_loop/results`: `kf_coarse15/` keyframes,
 `coarse15_mesh/post_fine.ply`, `sam_coarse15/` SAM outputs); paths are arguments or `~`-relative.
 
+## Calibration (Calibration.MD §2, update 2026-12-08)
+
+| Script | |
+|---|---|
+| `recalib_keyframes.py` | rewrite a `keyframes.csv` with the double sphere intrinsics (and `--extrinsics graph`) of `hector_double_sphere_multi_cam_calibration/config/athena/calibration`; images symlinked |
+| `kf_edge_alignment.py` | calibration check: mesh depth edges vs. image edges per keyframe set (median px; `tunnel_loop`: 2.74 factory, 1.91 calibrated) |
+
+Use the calibrated keyframes for everything downstream: `~/bags/tunnel_loop/results/kf_coarse15_calib_ext`
+with `textured_export_calib_ext` (see the results README). The SAM3 checkpoint (`facebook/sam3`) is
+gated on Hugging Face: request access, then `hf auth login`.
+
 ## `sam/`: SAM masks -> mesh objects (MetaObjects.MD §3.9)
 
 | Script | |

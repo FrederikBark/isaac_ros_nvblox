@@ -145,6 +145,24 @@ recorded pose and the double sphere model, compared with the image):
 A feature-based calibration is planned (`DoubleSphereCamera.MD`, "TODO: Feature-based fisheye
 calibration").
 
+**Update 2026-12-08: calibration from `hector_calibration_tools`.**
+`hector_double_sphere_multi_cam_calibration` (`config/athena/calibration/`, estimated on `tunnel_loop`)
+provides double sphere intrinsics of both wide-angle cameras (`wideangle_intrinsics.yaml`, front
+fx 1034.2 / xi 0.2465 / alpha 0.7571 at 3840 × 3032 vs. the factory 1066.6 / 0.272 / 0.766) and
+`T_base_link_sensor` for both LiDARs and both cameras (`extrinsics.yaml`, variants `urdf` / `chain` /
+`graph`, default `graph`; front camera 1.7° / 1.7 cm from the URDF; front LiDAR is the anchor).
+Live, `launch/calibration_overwrite.launch.py` of that package replaces `tf_static` and the camera
+info of a played bag. Recorded keyframes are rewritten offline with
+`nvblox_textured_mesh/prototypes/recalib_keyframes.py <kf_in> <kf_out> <calib_dir> [--extrinsics graph]`
+(intrinsics scaled with the pixel-centre convention of §1.3; poses `world_T_cam · T_base_cam(urdf)⁻¹ ·
+T_base_cam(graph)`, valid because the bag's `tf_static` is the URDF; images are symlinked).
+Effect, measured with `prototypes/kf_edge_alignment.py` (mesh depth edges vs. image Canny edges, 97
+front keyframes, quarter resolution): median distance 2.74 px (factory) → 2.32 px (intrinsics) →
+1.91 px (+ extrinsics); within 1 px 32.2 → 34.4 → 36.9 %. The intrinsics alone move a pixel by 1.7 px
+(centre) to 6 px (image edge) at half resolution. Object labelling (MetaObjects.MD §3.18) doubled its
+mean object IoU with the calibrated keyframes (0.08 → 0.18). The back camera's calibrated extrinsics
+are not applied to any keyframes yet (the back keyframes showed the ~10° offsets above).
+
 ---
 
 ## 3. Temporal calibration

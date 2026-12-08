@@ -783,6 +783,65 @@ into the wall with SAM2 (0.00) but not with SAM3 (0.63); doors <= 0.04 in every 
 Open: the votes per object should keep the evidence (distance, angle, view, modality) for a later
 voting on the refined objects; refinement merges need a per-object check against the GT.
 
+### 3.19 Next: evidence-based voting on the refined objects (design notes, 2026-12-08)
+
+Goal: a second label voting that weighs each observation by how good it is (distance, viewing angle,
+position in the image, mask source, modality) and runs on the **refined objects** ("hyper objects":
+`refine_objects.py` output), to test whether it beats the current count-based votes. Masks come first:
+the vote can only choose among the segments it is given, and the benchmark (§3.18) shows that the
+segments, not the classes, limit the result today.
+
+**Inputs that exist today** (all per texel of a textured export; baseline runs and GT kept in
+`~/bags/tunnel_loop/results/labels_2026-12-08/`, see its README):
+- online objects: `online_labels.py` → `texel_label.npy`, `state.npz` (`id1/w1/id2/w2` = the two
+  vote candidates per texel and their weights, `seen` / `masked` = number of views that saw / masked
+  the texel), `classes.json` (RADIO class, `sam3` votes per prompt, `sam3_share`, `radio_cls`),
+  `view_features.npz` (RADIO feature of the best views per object);
+- refined objects: `refine_objects.py` → `texel_label.npy` (refined ID per texel), `refined.json`
+  (class, texels, merge / split / delete statistics);
+- final classes: `final_classes.py` → `classes.json` (`source` radio / sam3 / rule).
+
+**Missing, to be recorded by `online_labels.py` (the votes are only counts today):**
+- an observation log: one row per (keyframe, view, mask, object) with keyframe ID, view name
+  (f / l / r / u or fisheye), camera / modality, mask source (SAM2 box prompt, SAM2 discovery, SAM3
+  instance + prompt + score), SAM score / stability, mask area and how many of the object's visible
+  texels it covers, the object's median distance and incidence angle (texel normal vs ray) in this
+  view, radial image position of its centroid (fisheye edge = blur and stretch), whether it touched
+  the robot mask or the view border, the RADIO / SAM3 class scores; per texel only aggregates
+  (e.g. best incidence angle, closest distance, number of views) to keep it small;
+- the mapping online ID → refined ID: `refine_objects.py` keeps the ID of one online object per
+  merged group and drops the rest; it must write the full remap (both merge passes, splits, deleted
+  objects), otherwise the observations of merged objects cannot be attributed.
+
+**Voting variants to compare** (on the refined objects, same masks):
+1. today: majority of class votes (texel-views);
+2. weighted by observation quality: w = f(distance) · g(incidence angle) · h(image radius) · mask score;
+3. per modality: front / back wide-angle (back camera calibrated, see `Calibration.MD` §2), RGB-D
+   cameras, thermal, LiDAR intensity, combined late (per-modality class distributions) vs early;
+4. view-level: only the k best views per object (as `radio_crops.py`) vs all views.
+
+**Evaluation:** `gt_bench.py eval` with `gt_tunnel_loop.json` (masks: found / IoU / precision /
+recall / fragments; classes: `thing_class_correct`, `stuff_class_acc`). The GT is drawn on renders,
+so it is independent of the export's texel layout and can score any export of the same map. Class
+GT is in the same file; it needs more objects (9 things today) before class accuracy means much.
+Baseline (calibrated keyframes, refined): SAM2 2 / 9 found, mean IoU 0.18; SAM3 v4 2 / 9, 0.20;
+online (before refinement) 3 / 9, 0.26 / 0.28.
+
+**Known pitfalls for the next steps:**
+- use the calibrated keyframes (`kf_coarse15_calib_ext`, `textured_export_calib_ext`); the factory
+  calibration halves the mean IoU;
+- doors are hardly visible to the front camera (side plates, tilt); add the back wide-angle camera
+  to the keyframes before judging door labels;
+- distant facades (> 15 m) are not in the map, so SAM3's best 2D results (window grids) cannot be
+  scored there;
+- glass panes are holes in the mesh: renders and projections see the surfaces behind them;
+- refinement merges lose objects (SAM2: sign into wall; SAM3: window shrinks) — check every merge
+  rule against the GT before building the voting on top of it;
+- SAM3 costs 2.1 s per keyframe with all views on every use (encode 0.31 s + 13 prompts 0.52 s per
+  view); fewer prompts, batched prompts or SAM3 only every n-th use of a view are untested;
+- GPU: SAM2 + RADIO + SAM3 peak 4.9 GB device-wide; another process on the card (an Ollama server
+  loaded 3.8–6 GB during these runs) pushes it over the 7 GB limit, so check the device first.
+
 ## 4. Implementation order
 
 1. **`InstanceLayer` + integrator, no association** (3.1). Feed ground-truth instance images with
@@ -799,7 +858,14 @@ voting on the refined objects; refinement merges need a per-object check against
 6. **Observations** (3.7): metadata, keyframe writer, `GetObservations`, SQLite persistence.
 7. **LiDAR cluster fusion rules** (3.5) with an external clustering node; then map-level
    connected-component refinement.
-8. **Later:**
+8. **Prototype track (`tunnel_loop`, §3.18–3.19), before porting to the node:**
+   - observation log in `online_labels.py` and the full online → refined ID map in
+     `refine_objects.py`;
+   - back wide-angle camera in the keyframes (calibrated extrinsics);
+   - check the refinement merges per GT object (`gt_bench.py`), fix the ones that lose objects;
+   - evidence-based voting variants on the refined objects, scored with `gt_bench.py`;
+   - more GT objects (classes), and a second bag once the method is fixed.
+9. **Later:**
    - per-object embeddings for open-vocabulary query;
    - thermal-camera observations;
    - built-in GPU range-image clustering;
@@ -821,6 +887,11 @@ voting on the refined objects; refinement merges need a per-object check against
     for deterministic CI. A SAM2 backend for manual runs.
   - Check `~/meta_objects` ID stability over a loop, the `SetMetaObjectState` →
     `QueryMetaObjects` round trip, and `GetObservations` crops against the source frames.
+- **Prototype benchmark on real data:** `gt_bench.py eval <export> gt_tunnel_loop.json
+  <refined labels>:<final classes>=<name> ...` scores object masks against the 3D GT of §3.18; run
+  it for every change of the labelling, the refinement or the voting, with the calibrated keyframes.
+  Calibration regressions: `kf_edge_alignment.py` (median depth-edge distance 1.91 px on
+  `tunnel_loop` with the calibrated keyframes).
 - **Metrics:** ID switches per object per minute, voxel purity / coverage against ground truth
   in simulation, plus the `ros/instance/*` timers. Association + integration should stay
   < 10 ms per mask frame at 5 cm voxels.
@@ -840,3 +911,8 @@ voting on the refined objects; refinement merges need a per-object check against
   for consumers of `~/instance_layer`; lazy is cheaper.
 - **Object state over time:** should "open/closed" changes trigger geometry re-association, e.g. a
   door swinging should not create a new object?
+- **Segmenter:** SAM3 is better in 2D but not yet in 3D (§3.18), and 3–4× slower. Keep SAM2 +
+  RADIO online and use SAM3 offline / on fewer views, or make SAM3 the only segmenter for things?
+  Decide after the evidence-based voting (§3.19).
+- **Which observation qualities matter** (distance, incidence angle, image radius, modality), and
+  should the vote weights be hand-set or learned from the GT?
