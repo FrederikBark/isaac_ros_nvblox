@@ -1,6 +1,6 @@
 """Rewrite keyframes.csv with calibrated double sphere intrinsics (and optionally extrinsics).
 recalib_keyframes.py <kf_in> <kf_out> <calib_dir> [--extrinsics graph]
-calib_dir: hector_double_sphere_multi_cam_calibration/config/athena/calibration (wideangle_intrinsics.yaml,
+calib_dir: hector_calibration_tools/hector_athena_calibration/config/calibration (wideangle_intrinsics.yaml,
 extrinsics.yaml). --extrinsics: world_T_cam = world_T_cam(recorded) * inv(T_base_cam urdf) * T_base_cam(variant);
 assumes the recorded tf_static is the URDF (true for tunnel_loop).
 Images are symlinked. Pixel centres: c_half = (c + 0.5) * s - 0.5 (as fisheye_camera_relay.py)."""

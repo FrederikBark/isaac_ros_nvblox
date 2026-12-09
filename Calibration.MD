@@ -146,12 +146,12 @@ A feature-based calibration is planned (`DoubleSphereCamera.MD`, "TODO: Feature-
 calibration").
 
 **Update 2026-12-08: calibration from `hector_calibration_tools`.**
-`hector_double_sphere_multi_cam_calibration` (`config/athena/calibration/`, estimated on `tunnel_loop`)
+`hector_double_sphere_multi_cam_calibration`, results in `hector_athena_calibration/config/calibration/` (estimated on `tunnel_loop`)
 provides double sphere intrinsics of both wide-angle cameras (`wideangle_intrinsics.yaml`, front
 fx 1034.2 / xi 0.2465 / alpha 0.7571 at 3840 × 3032 vs. the factory 1066.6 / 0.272 / 0.766) and
 `T_base_link_sensor` for both LiDARs and both cameras (`extrinsics.yaml`, variants `urdf` / `chain` /
 `graph`, default `graph`; front camera 1.7° / 1.7 cm from the URDF; front LiDAR is the anchor).
-Live, `launch/calibration_overwrite.launch.py` of that package replaces `tf_static` and the camera
+Live, `launch/calibration_overwrite.launch.py` of `hector_athena_calibration` replaces `tf_static` and the camera
 info of a played bag. Recorded keyframes are rewritten offline with
 `nvblox_textured_mesh/prototypes/recalib_keyframes.py <kf_in> <kf_out> <calib_dir> [--extrinsics graph]`
 (intrinsics scaled with the pixel-centre convention of §1.3; poses `world_T_cam · T_base_cam(urdf)⁻¹ ·
@@ -161,7 +161,25 @@ front keyframes, quarter resolution): median distance 2.74 px (factory) → 2.32
 1.91 px (+ extrinsics); within 1 px 32.2 → 34.4 → 36.9 %. The intrinsics alone move a pixel by 1.7 px
 (centre) to 6 px (image edge) at half resolution. Object labelling (MetaObjects.MD §3.18) doubled its
 mean object IoU with the calibrated keyframes (0.08 → 0.18). The back camera's calibrated extrinsics
-are not applied to any keyframes yet (the back keyframes showed the ~10° offsets above).
+were not applied to keyframes at first (the back keyframes showed the ~10° offsets above).
+
+**Back wide-angle camera (2026-12-08).** `prototypes/back_keyframes.py` adds back-camera keyframes to a
+calibrated front set from the bag: for each front keyframe the back image closest in time (|dt| ≤ 50 ms,
+288 of 290), pose `map_T_odom · odom_T_base_footprint` (tf, interpolated) `· base_footprint_T_base_link ·
+T_base_back` (`extrinsics.yaml`, `graph`), calibrated back intrinsics. Check: the same chain with the
+front mount reproduces the front keyframe poses exactly (0.00 cm, ≤ 0.02°). Mask: the static mask of
+`hector_athena_calibration/config/back_wideangle_mask.png` only removes the area outside the image circle,
+and `fisheye_self_mask.py` over the whole bag misses the flipper plates (the flippers move at the start);
+so the robot is estimated from the selected back images (pixels at the exposure-normalised median image,
+absolute deviation < 0.12, holes filled, dilated 12 px): housing and both flipper plates, 16 % of the
+image; 15 keyframes whose robot region differs (flippers moving) are dropped -> 273 back keyframes.
+Alignment (`kf_edge_alignment.py`, back keyframes): median 2.87 px with the `graph` mount and also with the
+URDF mount; per keyframe 1.0 px (structured near geometry: door frames, passages) to 6.7 px (keyframes
+with noisy far mesh edges), so the metric cannot tell the two mounts apart for this camera; visually the
+mesh edges fit door frames and passages. Results: `kf_coarse15_fb` (front + back keyframes),
+`calib_mesh/post_fine_fb.ply` (1.02 M of 1.35 M vertices colored, front only 0.77 M),
+`textured_export_fb`. The back camera's colors differ slightly from the front's (no cross-camera
+photometric calibration), and pavement shows streaks.
 
 ---
 

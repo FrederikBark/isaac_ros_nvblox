@@ -26,7 +26,11 @@ majority object label. 26-neighbourhood between cells via a sorted key table.
 Texels take the label of their cell where it changed (merged, deleted, filled, snapped); other
 texels keep their own label (2 cm detail inside the cells is kept).
 out_dir: label export as label_bake.py, classes per object (merged objects keep the class of the
-larger part), stats.json; out_dir/classes: texels colored by class.
+larger part), stats.json; out_dir/classes: texels colored by class; id_map.json: where every online object
+went (to attribute the online observation log to the refined objects): "online_to_refined" = the refined
+object holding most of its texels (0: none), "overlap" = {online: {refined: texels}} (refined 0 = unlabelled),
+"merge_root" = {id: root} of both merge passes (ids >= the online maximum are split parts, see "split"),
+"merges" = every executed merge with its rule (same_class / covote / strong_covote) and measurements.
 """
 import argparse, collections, colorsys, json, os, sys, time
 
@@ -47,6 +51,10 @@ def main():
     ap.add_argument("--merge_normal", type=float, default=0.9)
     ap.add_argument("--covote", type=float, default=0.2)
     ap.add_argument("--covote_mixed", action="store_true", help="old co-vote rule: any classes, no normal check for strong co-votes")
+    ap.add_argument("--thing_rules", type=int, default=1, help="things (window, door, tree, sign, ...): co-votes never "
+                    "merge two things of different classes (a tree in front of a window contests its texels: occlusion, "
+                    "not one object), and two things of the same class need co-votes as well (neighbouring windows are "
+                    "separate instances); 0: old rules (MetaObjects.MD §3.20)")
     ap.add_argument("--max_orient", type=float, default=0.5, help="max difference of the up- / down-facing share of two objects to merge")
     ap.add_argument("--fill_orient", type=int, default=1, help="fill only into objects of matching orientation (0: off)")
     ap.add_argument("--max_thing_m2", type=float, default=15.0, help="vertical window / door / sign objects larger than "
@@ -76,6 +84,7 @@ def main():
     col = np.concatenate(col).astype(np.float32) / 255
     z = np.load(f"{a.online}/state.npz")
     label0 = z["label"].astype(np.int64)
+    label_online = label0.copy()
     cls_info = json.load(open(f"{a.online}/classes.json"))["objects"]
     cls = {int(g): d["cls"] for g, d in cls_info.items()}
     P_ = torch.from_numpy(pos).to(dev); N_ = torch.from_numpy(nrm).to(dev); C_ = torch.from_numpy(col).to(dev)
@@ -168,6 +177,8 @@ def main():
     cl = cell_labels(L)
     print(f"{len(pos)} texels, {nc} cells of {a.cell * 100:.0f} cm, {time.time() - t0:.1f} s", flush=True)
     remap = torch.arange(n_obj, device=dev)
+    remap_total = torch.arange(n_obj, device=dev)
+    merge_log = []        # every executed merge: pass, the two objects (roots at that time), rule and measurements
 
     SUPER = {c: "ground" for c in ("floor", "pavement", "road", "grass", "cobblestone ground", "curb")}
     SUPER.update({"wall": "wall", "building facade": "wall", "ceiling": "ceiling", "roof": "ceiling"})
@@ -210,6 +221,9 @@ def main():
                               (fam(int(p) // n_obj) and sup(int(p) // n_obj) != sup(int(p) % n_obj)) for p in upk.tolist()],
                              device=dev, dtype=torch.bool)
         strong = (covote > 2 * a.covote) & (ndot > a.merge_normal)
+        both_thing = torch.tensor([cls.get(int(p) // n_obj) is not None and cls.get(int(p) % n_obj) is not None and
+                                   not fam(int(p) // n_obj) and not fam(int(p) % n_obj) for p in upk.tolist()],
+                                  device=dev, dtype=torch.bool)
         # orientation of the whole objects: share of up- and down-facing texels; a mostly horizontal object never
         # joins a mostly vertical one (the smoothed mesh bends continuously at wall / ground corners)
         sL = L > 0
@@ -222,7 +236,14 @@ def main():
         if a.covote_mixed:
             mixed[:] = False
             strong = covote > 2 * a.covote
-        ok = (ncontact >= a.min_contact) & (dcol < a.merge_color) & (ndot > a.merge_normal) & (same_cls | ((covote > a.covote) & ~mixed))
+        if a.thing_rules:
+            mixed = mixed | (both_thing & ~same_cls)
+            same_ok = same_cls & (~both_thing | (covote > a.covote))
+            stats[f"thing_blocked_{tag}"] = int(((ncontact >= a.min_contact) & both_thing & ((~same_cls & (covote > a.covote)) |
+                                                                                           (same_cls & (covote <= a.covote)))).sum())
+        else:
+            same_ok = same_cls
+        ok = (ncontact >= a.min_contact) & (dcol < a.merge_color) & (ndot > a.merge_normal) & (same_ok | ((covote > a.covote) & ~mixed))
         ok |= (ncontact >= a.min_contact) & strong & ~mixed
         ok &= orient
         sc = same_cls & (ncontact >= a.min_contact)
@@ -238,11 +259,23 @@ def main():
             return x
         osz = osize.tolist()
         merged = 0
-        for p in upk[ok].tolist():
+        r_color = ((ncontact >= a.min_contact) & (dcol < a.merge_color) & (ndot > a.merge_normal) & same_ok).tolist()
+        r_cov = ((ncontact >= a.min_contact) & (dcol < a.merge_color) & (ndot > a.merge_normal) & (covote > a.covote) & ~mixed).tolist()
+        okl, pl = ok.tolist(), upk.tolist()
+        dl, nl_, cvl, ncl = dcol.tolist(), ndot.tolist(), covote.tolist(), ncontact.tolist()
+        for i_ in range(len(pl)):
+            if not okl[i_]:
+                continue
+            p = pl[i_]
             x, y = find(p // n_obj), find(p % n_obj)
             if x != y:
                 if osz[x] < osz[y]:
                     x, y = y, x
+                merge_log.append(dict(step=tag, a=p // n_obj, b=p % n_obj, root=x, child=y,
+                                      cls_a=cls.get(p // n_obj), cls_b=cls.get(p % n_obj),
+                                      size_a=int(osize[p // n_obj]), size_b=int(osize[p % n_obj]),
+                                      rule="same_class" if r_color[i_] else "covote" if r_cov[i_] else "strong_covote",
+                                      dcol=round(dl[i_], 3), ndot=round(nl_[i_], 3), covote=round(cvl[i_], 3), contact=int(ncl[i_])))
                 parent[y] = x; osz[x] += osz[y]; merged += 1
         stats[f"merged_{tag}"] = merged
         print(f"merge ({tag}): {int(ok.sum())} of {len(upk)} adjacent pairs qualify, {merged} merges", flush=True)
@@ -252,6 +285,7 @@ def main():
     if "merge" in steps:
         remap = merge(L, cl, "first")
         L = remap[L]; cl = remap[cl]
+        remap_total = remap.clone()
 
     # --- 2. delete
     if "delete" in steps:
@@ -332,6 +366,7 @@ def main():
         L2 = torch.where((cl != cl_orig)[cell], cl[cell], L)
         remap2 = merge(L2, cl, "after fill")
         cl = remap2[cl]; L = remap2[L]; cl_orig = remap2[cl_orig]
+        remap_total = remap2[remap_total]
 
     # --- 4. snap
     if "snap" in steps:
@@ -374,6 +409,24 @@ def main():
     out_cls = {int(g): cls.get(int(g), "unknown") for g in ids}
     json.dump(dict(stats=stats, objects={str(g): dict(cls=out_cls[g], texels=int(c)) for g, c in zip(ids, counts)}),
               open(f"{a.out}/refined.json", "w"), indent=1)
+    # where every online object went
+    ko = label_online > 0
+    pk = label_online[ko] * (int(label.max()) + 1) + label[ko]
+    upk, pc = np.unique(pk, return_counts=True)
+    overlap = collections.defaultdict(dict)
+    for k_, c_ in zip(upk.tolist(), pc.tolist()):
+        overlap[k_ // (int(label.max()) + 1)][k_ % (int(label.max()) + 1)] = c_
+    o2r = {g: max((r_ for r_ in d if r_ > 0), key=lambda r_: d[r_], default=0) for g, d in overlap.items()}
+    rt = remap_total.cpu().numpy()
+    json.dump(dict(online_to_refined={str(g): int(r_) for g, r_ in sorted(o2r.items())},
+                   overlap={str(g): {str(r_): int(c_) for r_, c_ in sorted(d.items(), key=lambda x: -x[1])} for g, d in sorted(overlap.items())},
+                   merge_root={str(i): int(r_) for i, r_ in enumerate(rt) if r_ != i},
+                   split=stats.get("split_mixed", {}), deleted=sorted(int(g) for g in stats.get("deleted", {})),
+                   online_max=int(label_online.max()), merges=merge_log),
+              open(f"{a.out}/id_map.json", "w"))
+    n_m = sum(1 for g, r_ in o2r.items() if r_ and r_ != g)
+    print(f"id map: {len(o2r)} online objects -> {len(set(o2r.values()) - {0})} refined; {n_m} renamed (merged), "
+          f"{sum(1 for r_ in o2r.values() if r_ == 0)} without a refined object", flush=True)
     lut = np.zeros(int(label.max()) + 1, np.int64)
     for g in ids:
         lut[g] = classes.index(out_cls[g]) + 1 if out_cls[g] in classes else 0

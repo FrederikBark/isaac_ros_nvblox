@@ -15,6 +15,11 @@ gt_bench.py eval <export_dir> <gt.json> <label_dir>[:<class_dir>]=<name> ... [--
     fragments = predicted objects holding >= 10 % of its texels; stuff regions (a stretch of wall or
     pavement): purity = share of the largest predicted object, fragments. "class" is optional
     (class accuracy = share of texels whose final class matches, synonym groups below).
+gt_bench.py trace <export_dir> <gt.json> <online_dir> <refined_dir> [--out trace.json]
+    per GT thing: where refinement wins or loses it. Best online object and best refined object (IoU, P, R);
+    the refined object's texels by origin (online object, inside / outside the GT; 0 = filled from unlabelled
+    texels); where the GT texels of the online object went; the merges (refine_objects.py id_map.json) that
+    built the refined object, with their rule and measurements.
 """
 import json, os, sys
 
@@ -99,8 +104,87 @@ def gt_texels(pos, view, dep, poly, depth_band=0.0):
     return np.nonzero(ok)[0]
 
 
+def gt_all(export, gtf):
+    gt = json.load(open(gtf))
+    E = load_export(export)
+    import label_bake as LB
+    _, pos, _, _ = LB.texels(export)
+    deps = {vn: render(E, view)[1] for vn, view in gt["views"].items()}
+    return gt, [(o, gt_texels(pos, gt["views"][o["view"]], deps[o["view"]], o["poly"],
+                              o.get("depth_band", 0.75 if o.get("kind", "thing") == "thing" else 0.0))) for o in gt["objects"]]
+
+
+def iou_best(lab, tx):
+    l = lab[tx]
+    ids, cnt = np.unique(l[l > 0], return_counts=True)
+    if not len(ids):
+        return 0, 0.0, 0.0, 0.0
+    g = int(ids[np.argmax(cnt)]); inter = int(cnt.max()); size = int((lab == g).sum())
+    return g, inter / (len(tx) + size - inter), inter / size, inter / len(tx)
+
+
+def trace(export, gtf, online, refined, out=""):
+    gt, gts = gt_all(export, gtf)
+    lo = np.load(f"{online}/texel_label.npy"); lr = np.load(f"{refined}/texel_label.npy")
+    im = json.load(open(f"{refined}/id_map.json"))
+    co = {int(g): d["cls"] for g, d in json.load(open(f"{online}/classes.json"))["objects"].items()}
+    cr = {int(g): d["cls"] for g, d in json.load(open(f"{refined}/refined.json"))["objects"].items()}
+    res = []
+    for o, tx in gts:
+        if o.get("kind", "thing") != "thing" or not len(tx):
+            continue
+        g0, iou0, p0, r0 = iou_best(lo, tx)
+        g1, iou1, p1, r1 = iou_best(lr, tx)
+        ing = np.zeros(len(lo), bool); ing[tx] = True
+        # refined object's texels by origin
+        sel = lr == g1
+        org, oc = np.unique(lo[sel], return_counts=True)
+        org_in = {int(g): int(((lo == g) & sel & ing).sum()) for g in org}
+        comp = sorted([dict(online=int(g), cls=co.get(int(g), "-"), texels=int(c), in_gt=org_in[int(g)])
+                       for g, c in zip(org, oc)], key=lambda d: -d["texels"])
+        # where the GT texels of the online object went
+        m0 = (lo == g0) & ing
+        dst, dc = np.unique(lr[m0], return_counts=True)
+        went = {int(d): int(c) for d, c in zip(dst, dc)}
+        # merges that grew the component of the online object g0 (replay of the union-find per pass)
+        mrg, cur = [], g0
+        for step in dict.fromkeys(m["step"] for m in im.get("merges", [])):
+            par = {}
+            def find(x):
+                while par.get(x, x) != x:
+                    x = par[x]
+                return x
+            for m in (m for m in im.get("merges", []) if m["step"] == step):
+                r_, c_ = find(m["a"]), find(m["b"])
+                if find(cur) in (r_, c_):
+                    mrg.append(m)
+                par[m["child"]] = m["root"]
+            cur = find(cur)
+        res.append(dict(name=o["name"], cls=o.get("class", ""), gt_texels=int(len(tx)),
+                        online=dict(obj=g0, cls=co.get(g0, "-"), iou=round(iou0, 3), precision=round(p0, 3), recall=round(r0, 3),
+                                    size=int((lo == g0).sum())),
+                        refined=dict(obj=g1, cls=cr.get(g1, "-"), iou=round(iou1, 3), precision=round(p1, 3), recall=round(r1, 3),
+                                     size=int(sel.sum())),
+                        online_deleted=g0 in im.get("deleted", []), refined_from=comp[:8], online_gt_went_to=went, merges=mrg))
+        d = res[-1]
+        print(f"== {o['name']} ({o.get('class', '')}, {len(tx)} GT texels)")
+        print(f"   online  obj {g0} {co.get(g0, '-')}: IoU {iou0:.2f} P {p0:.2f} R {r0:.2f} ({d['online']['size']} texels)"
+              f"{'  [deleted]' if d['online_deleted'] else ''}")
+        print(f"   refined obj {g1} {cr.get(g1, '-')}: IoU {iou1:.2f} P {p1:.2f} R {r1:.2f} ({d['refined']['size']} texels)")
+        print("   refined object from: " + ", ".join(f"{c['online']}:{c['cls']} {c['texels']} ({c['in_gt']} in GT)" for c in comp[:6]))
+        print(f"   GT texels of online obj {g0} went to: {went}")
+        for m in mrg[:12]:
+            print(f"   merge [{m['step']}] {m['a']}:{m['cls_a']}({m['size_a']}) + {m['b']}:{m['cls_b']}({m['size_b']}) -> {m['root']}: "
+                  f"{m['rule']} dcol {m['dcol']} ndot {m['ndot']} covote {m['covote']} contact {m['contact']}")
+    if out:
+        json.dump(res, open(out, "w"), indent=1)
+
+
 def main():
     cmd = sys.argv[1]
+    if cmd == "trace":
+        trace(*sys.argv[2:6], out=sys.argv[sys.argv.index("--out") + 1] if "--out" in sys.argv else "")
+        return
     if cmd == "render":
         export, out, view = sys.argv[2:5]
         if "--kf" in sys.argv:

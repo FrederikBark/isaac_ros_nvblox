@@ -15,9 +15,17 @@ Per keyframe, in recording order, with all state on the GPU (as a live node woul
  5. voting: prompt masks vote for their object directly, discovered masks are associated by IoU
     (label_bake.associate); same two-candidate voting and final labels as label_bake.py
 
-Output as label_bake.py (chunks/<name>_label.png, blended JPGs, texel_label.npy) plus timings.
+Output as label_bake.py (chunks/<name>_label.png, blended JPGs, texel_label.npy) plus timings, and the
+evidence for a later voting on the refined objects (MetaObjects.MD §3.19):
+ - observations.npz: one row per (view, mask, object) that voted: keyframe, view, camera, mask source
+   (SAM2 prompt / SAM2 discovery / SAM3 + prompt), SAM score, mask area, votes (texels), the object's
+   visible texels in this view before the vote (0: new object), mean distance, mean |cos| incidence, mean
+   angle of the texels' rays to the camera's optical axis (fisheye: image radius), whether the mask touches
+   the robot / image border; with --classify also one row per RADIO crop (crop_*: object, keyframe, view
+   score, top class and similarity). Columns and code tables in observations.json.
+ - state.npz additionally: min_dist (closest distance) and best_cos (best incidence) per texel.
 """
-import argparse, os, sys, time
+import argparse, faulthandler, os, signal, sys, time
 
 import numpy as np
 
@@ -105,6 +113,7 @@ def main():
                     "object's visible texel-views in views with SAM3")
     ap.add_argument("--gt", default="", help="{object: [classes]} json -> accuracy (object IDs of the same run)")
     a = ap.parse_args()
+    faulthandler.register(signal.SIGUSR1, all_threads=True)   # kill -USR1 <pid> dumps the stacks to stderr
     import cv2, torch
     from torchvision.ops.boxes import batched_nms
     from sam2.build_sam import build_sam2
@@ -145,6 +154,11 @@ def main():
     masked_n = torch.zeros(n, dtype=torch.int16, device=dev)  # ... and inside a mask (not at an edge)
     tried_n = torch.zeros(n, dtype=torch.int16, device=dev)   # discovery runs in which a texel was in the free area
     id2 = torch.zeros(n, dtype=torch.int32, device=dev); w2 = torch.zeros(n, device=dev)
+    min_dist = torch.full((n,), float("inf"), device=dev)      # closest distance of a visible texel
+    best_cos = torch.zeros(n, device=dev)                       # best incidence (|cos| normal vs ray)
+    obs = []             # per view: dict of column tensors (observation log)
+    crop_obs = []        # per RADIO crop: (object, keyframe, view score, class index, similarity)
+    view_names, cam_names = [], []
     next_id = 1
     cos_max = float(np.cos(np.radians(a.max_angle)))
     src = P.KeyframeSource(a.keyframes)
@@ -178,6 +192,16 @@ def main():
         vis, pix = LB.visible(pos_t, nrm_t, rr, cam, W, H, valid, a.max_dist, cos_max)
         seen_n[vis] += 1
         pv = pix[vis]
+        # geometry of the visible texels: distance, incidence, angle to the camera's optical axis
+        Rr_, tr_ = P.kf_pose(rr)
+        cc_ = torch.from_numpy(tr_.astype(np.float32)).to(dev)
+        ax_ = torch.from_numpy(np.asarray(rr.get("_axis", Rr_[:, 2]), dtype=np.float32)).to(dev)
+        ray_ = pos_t[vis] - cc_
+        dist_v = ray_.norm(dim=1).clamp(min=1e-6)
+        cos_v = ((nrm_t[vis] * ray_).sum(1) / dist_v).abs()
+        off_v = torch.rad2deg(torch.acos(((ray_ @ ax_) / dist_v).clamp(-1, 1)))
+        min_dist[vis] = torch.minimum(min_dist[vis], dist_v)
+        best_cos[vis] = torch.maximum(best_cos[vis], cos_v)
         obj = torch.where((w1[vis] >= 1) & (w1[vis] > w2[vis]), id1[vis], 0).long()
         t3 = sync(); T["visibility"] += t3 - t2
 
@@ -185,6 +209,8 @@ def main():
         li = torch.zeros(H * W, dtype=torch.int32, device=dev)     # slot per pixel; slot -> object in slot_obj
         slot_obj = [0]
         slot_area = [0]
+        slot_score = [0.0]
+        slot_src = [-1]        # 0 SAM2 prompt, 1 SAM2 discovery, 2 SAM3 instance
         dbg_boxes = []
         sel = obj > 0
         if sel.any():
@@ -258,11 +284,12 @@ def main():
                         stats["leak_rejected"] = stats.get("leak_rejected", 0) + int(((outside > a.max_outside) & (score[:, 0].float() >= a.prompt_score)).sum())
                     stats["prompts"] += len(oids[sl])
                     for j in torch.nonzero(acc).squeeze(1).tolist():
-                        accepted.append((int(mk[j].sum()), mk[j], int(oids[sl][j])))
+                        accepted.append((int(mk[j].sum()), mk[j], int(oids[sl][j]), float(score[j, 0])))
                     dbg_boxes += [(boxes[sl][j].tolist(), int(oids[sl][j]), bool(acc[j])) for j in range(len(oids[sl]))]
-                for area, m_, o_ in sorted(accepted, key=lambda x: -x[0]):      # small masks over large ones
+                for area, m_, o_, sc_p in sorted(accepted, key=lambda x: -x[0]):      # small masks over large ones
                     slot_obj.append(o_)
                     slot_area.append(area)
+                    slot_score.append(sc_p); slot_src.append(0)
                     li[m_] = len(slot_obj) - 1
                 stats["accepted"] += len(accepted)
         n_prompt_slots = len(slot_obj)
@@ -278,6 +305,7 @@ def main():
             for k_, sc_, m_ in sorted(inst, key=lambda x: -int(x[2].sum())):
                 slot_obj.append(-1)
                 slot_area.append(float(m_.sum()))
+                slot_score.append(float(sc_)); slot_src.append(2)
                 li[m_.view(-1)] = len(slot_obj) - 1
                 slot_cls[len(slot_obj) - 1] = k_
             stats["sam3_views"] = stats.get("sam3_views", 0) + 1
@@ -365,6 +393,7 @@ def main():
                     keep_m, keep_s, keep_b = [M[k_]], [Sc[k_]], [B[k_]]
                 if keep_m:
                     M = keep_m[0]
+                    Ms = keep_s[0].tolist()
                     stats["discovered"] += len(M)
                     for j in torch.argsort(M.sum(1), descending=True).tolist():
                         slot_obj.append(-1)                  # object decided by association
@@ -373,6 +402,7 @@ def main():
                         over = (li == 0) | (big[li] & (area_j < a.part_size * torch.tensor(slot_area, device=dev)[li].float()))
                         li[M[j] & over] = len(slot_obj) - 1
                         slot_area.append(area_j)
+                        slot_score.append(Ms[j]); slot_src.append(1)
                         big = torch.cat([big, torch.zeros(1, dtype=torch.bool, device=dev)])
         t5 = sync(); T["discovery"] += t5 - t4
 
@@ -422,6 +452,42 @@ def main():
                     g_d, next_id = LB.associate(l_d, cur, next_id, a.iou, a.min_texels, stats)
                 g_of = torch.where(d_sel, g_d, g_of)
             mm = g_of > 0
+            # --- observation log: one row per (mask slot, object) of this view, before the vote changes labels
+            if mm.any():
+                kp = keep.nonzero().squeeze(1)[mm]                 # index into vis of the voting texels
+                lo, go = l[mm], g_of[mm].long()
+                key_ = lo * (next_id + 1) + go
+                uk, inv_, cnt_ = torch.unique(key_, return_inverse=True, return_counts=True)
+                cf = cnt_.float()
+                def gmean(x):
+                    return torch.zeros(len(uk), device=dev).index_add_(0, inv_, x) / cf
+                s_u, g_u = uk // (next_id + 1), uk % (next_id + 1)
+                # the object's visible texels in this view before the vote (coverage denominator)
+                vis_obj = torch.bincount(obj, minlength=next_id + 1)
+                # masks touching the robot mask / image border
+                inval = ~valid.view(1, 1, H, W)
+                inval = torch.nn.functional.pad(inval.float(), (1, 1, 1, 1), value=1.0)
+                near = torch.nn.functional.max_pool2d(inval, 7, 1, 3)[0, 0, 1:-1, 1:-1].reshape(-1) > 0
+                touch = torch.zeros(len(slot_obj), dtype=torch.bool, device=dev)
+                touch[torch.unique(li[near & (li > 0)]).long()] = True
+                if vname not in view_names:
+                    view_names.append(vname)
+                cname = rr.get("frame_id", "")
+                if cname not in cam_names:
+                    cam_names.append(cname)
+                sl_t = torch.tensor(slot_score, device=dev); ar_t = torch.tensor(slot_area, device=dev)
+                sr_t = torch.tensor(slot_src, device=dev)
+                k3_t = torch.full((len(slot_obj),), -1, dtype=torch.long, device=dev)
+                for s_, k_ in slot_cls.items():
+                    k3_t[s_] = k_
+                obs.append(dict(
+                    kf=torch.full((len(uk),), int(rr["id"]), dtype=torch.int32), view=torch.full((len(uk),), view_names.index(vname), dtype=torch.int16),
+                    cam=torch.full((len(uk),), cam_names.index(cname), dtype=torch.int16),
+                    obj=g_u.int().cpu(), src=sr_t[s_u].to(torch.int8).cpu(), sam3_cls=k3_t[s_u].to(torch.int16).cpu(),
+                    score=sl_t[s_u].half().cpu(), mask_px=ar_t[s_u].int().cpu(), votes=cnt_.int().cpu(),
+                    obj_visible=vis_obj[g_u.clamp(max=len(vis_obj) - 1)].int().cpu(),
+                    dist=gmean(dist_v[kp]).half().cpu(), cos=gmean(cos_v[kp]).half().cpu(), off_axis=gmean(off_v[kp]).half().cpu(),
+                    touches_border=touch[s_u].cpu()))
             LB.vote(id1, w1, id2, w2, vv_[mm], g_of[mm])
             if s3_ran:
                 sc_lut = torch.full((len(slot_obj),), -1, dtype=torch.long, device=dev)
@@ -490,6 +556,8 @@ def main():
                     sm = torch.nn.functional.normalize(sm.float(), dim=-1)
                     for i_, (_, j, g) in enumerate(cand):
                         f_ = torch.nn.functional.normalize(sm[2 * i_] + sm[2 * i_ + 1], dim=0)
+                        sv_, si_ = (f_ @ temb.T).max(0)
+                        crop_obs.append((g, int(r["id"]), float(score[j]), int(si_), float(sv_)))
                         lst = views.setdefault(g, [])
                         lst.append((score[j], f_)); lst.sort(key=lambda x: -x[0]); del lst[a.views:]
                     stats["crops"] += 2 * len(cand)
@@ -504,24 +572,24 @@ def main():
         cp_, sp_ = np.cos(np.radians(float(pitch))), np.sin(np.radians(float(pitch)))
         Ry = np.array([[cy_, 0, sy_], [0, 1, 0], [-sy_, 0, cy_]])
         Rx = np.array([[1, 0, 0], [0, cp_, sp_], [0, -sp_, cp_]])
-        pviews.append(dict(name=name, Rv=Ry @ Rx, every=int(every), disc_every=dev_, offset=i, grid=None))
+        pviews.append(dict(name=name, Rv=Ry @ Rx, every=int(every), disc_every=dev_, offset=i, grid={}))
     S = a.persp_size
     fp_ = (S / 2) / np.tan(np.radians(a.persp_fov) / 2)
     pin = dict(model="pinhole", fx=fp_, fy=fp_, cx=(S - 1) / 2, cy=(S - 1) / 2, W=S, H=S)
     fmask_cache = {}
 
-    def view_grid(v, camf, Wf, Hf):
-        """grid_sample grid (fisheye pixels of every view pixel) and the in-image mask; same intrinsics for
-        all keyframes, so computed once per view."""
-        if v["grid"] is None:
+    def view_grid(v, camf, Wf, Hf, ckey):
+        """grid_sample grid (fisheye pixels of every view pixel) and the in-image mask; computed once per view
+        and camera (ckey: the keyframe's intrinsics, e.g. front / back camera)."""
+        if ckey not in v["grid"]:
             g = torch.arange(S, device=dev).float()
             gy, gx = torch.meshgrid((g - pin["cy"]) / fp_, (g - pin["cx"]) / fp_, indexing="ij")
             rays = torch.stack([gx, gy, torch.ones_like(gx)], -1).view(-1, 3) @ torch.from_numpy(v["Rv"].T.astype(np.float32)).to(dev)
             u, w, ok, _ = P.project(camf, rays, xp=torch)
             ok &= (u >= 0) & (u <= Wf - 1) & (w >= 0) & (w <= Hf - 1)
-            v["grid"] = torch.stack([(u + 0.5) / Wf * 2 - 1, (w + 0.5) / Hf * 2 - 1], -1).view(1, S, S, 2)
-            v["inside"] = ok.view(S, S)
-        return v["grid"], v["inside"]
+            v["grid"][ckey] = (torch.stack([(u + 0.5) / Wf * 2 - 1, (w + 0.5) / Hf * 2 - 1], -1).view(1, S, S, 2),
+                               ok.view(S, S))
+        return v["grid"][ckey]
 
     def half_valid(r, W, H):
         mname = r.get("mask_file") or ""
@@ -535,6 +603,7 @@ def main():
         return valid
 
     view_count = {}
+    cam_count = {}      # keyframes per camera (frame_id): the view schedule runs per camera
     for r in rows:
         t = time.time()
         img_full = cv2.imread(f"{a.keyframes}/{r['image_file']}")
@@ -547,6 +616,9 @@ def main():
         else:
             Hf, Wf = img_full.shape[:2]
             camf = P.kf_camera(r, 1.0)
+            ckey = tuple(r.get(c, "") for c in ("model", "fu", "fv", "cu", "cv", "xi", "alpha", "width", "height"))
+            kc = cam_count.get(r.get("frame_id", ""), 0)
+            cam_count[r.get("frame_id", "")] = kc + 1
             img_t = torch.from_numpy(cv2.cvtColor(img_full, cv2.COLOR_BGR2RGB)).to(dev).permute(2, 0, 1)[None].float()
             mname = r.get("mask_file") or ""
             fm = fmask_cache.get(mname)
@@ -557,9 +629,9 @@ def main():
                     fmask_cache[mname] = fm
             R0, t0_ = P.kf_pose(r)
             for v in pviews:
-                if (k + v["offset"]) % v["every"]:
+                if (kc + v["offset"]) % v["every"]:
                     continue
-                grid, inside = view_grid(v, camf, Wf, Hf)
+                grid, inside = view_grid(v, camf, Wf, Hf, ckey)
                 valid = (torch.nn.functional.grid_sample(fm, grid, mode="nearest", align_corners=False)[0, 0] > 0.5) & inside
                 if valid.float().mean() < a.persp_min_valid:
                     stats["views_skipped"] = stats.get("views_skipped", 0) + 1
@@ -568,6 +640,7 @@ def main():
                 img_v = img_v.clamp(0, 255).byte().permute(1, 2, 0).cpu().numpy()
                 Rw = R0 @ v["Rv"]
                 rr = dict(r); rr.update({f"r{i}{j}": Rw[i, j] for i in range(3) for j in range(3)})
+                rr["_axis"] = R0[:, 2]
                 vk = view_count.get(v["name"], 0)
                 jobs.append((img_v, pin, rr, valid, f"{r['id']}_{v['name']}", v["disc_every"], vk, v["name"]))
                 view_count[v["name"]] = vk + 1
@@ -600,7 +673,24 @@ def main():
         print("views per keyframe:", {n_: round(c_ / k, 2) for n_, c_ in view_count.items()}, flush=True)
     LB.write_labels(label, chunks, a.export, a.out)
     np.savez_compressed(f"{a.out}/state.npz", id1=id1.cpu().numpy(), w1=w1.cpu().numpy(), id2=id2.cpu().numpy(),
-                        w2=w2.cpu().numpy(), seen=seen_n.cpu().numpy(), masked=masked_n.cpu().numpy(), label=label)
+                        w2=w2.cpu().numpy(), seen=seen_n.cpu().numpy(), masked=masked_n.cpu().numpy(), label=label,
+                        min_dist=min_dist.half().cpu().numpy(), best_cos=best_cos.half().cpu().numpy())
+    import json
+    cols = {}
+    if obs:
+        cols = {c: torch.cat([o[c] for o in obs]).numpy() for c in obs[0]}
+    if crop_obs:
+        ca = np.array(crop_obs, dtype=np.float64)
+        cols.update(crop_obj=ca[:, 0].astype(np.int32), crop_kf=ca[:, 1].astype(np.int32), crop_score=ca[:, 2].astype(np.float32),
+                    crop_cls=ca[:, 3].astype(np.int16), crop_sim=ca[:, 4].astype(np.float32))
+    np.savez_compressed(f"{a.out}/observations.npz", **cols)
+    json.dump(dict(views=view_names, cameras=cam_names, src=["sam2_prompt", "sam2_discovery", "sam3"],
+                   sam3_prompts=s3.prompts if s3 is not None else [], radio_classes=classes if a.classify else [],
+                   columns={c: str(v.dtype) for c, v in cols.items()},
+                   notes="obj = online object ID at the time of the view (texel_label / refine map); dist m; off_axis deg; "
+                         "obj_visible = visible texels of obj in this view before the vote (0: new object)"),
+              open(f"{a.out}/observations.json", "w"), indent=1)
+    print(f"observation log: {len(cols.get('obj', []))} mask observations, {len(crop_obs)} crops", flush=True)
     if a.classify:
         import collections, json, colorsys
         groups = RCR.class_groups(classes)

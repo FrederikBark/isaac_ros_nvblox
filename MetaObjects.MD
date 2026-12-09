@@ -741,7 +741,7 @@ wall beside it, 463 + 622 = 11.7 m²; the sign object covers wall next to it).
 ### 3.18 Calibrated camera, SAM3 instances, 3D ground-truth benchmark (2026-12-08)
 
 **Calibration.** Keyframes rewritten with the double sphere intrinsics and the `graph` extrinsics of
-`hector_double_sphere_multi_cam_calibration` (`config/athena/calibration`, `tunnel_loop`): mesh depth
+`hector_double_sphere_multi_cam_calibration` (results in `hector_athena_calibration/config/calibration`, `tunnel_loop`): mesh depth
 edges vs image edges in 97 keyframes, median 2.74 -> 2.32 px (intrinsics) -> 1.91 px (+ extrinsics,
 1.7° / 1.7 cm from the URDF). Results in `~/bags/tunnel_loop/results/{kf_coarse15_calib*,calib_mesh,
 textured_export_calib*}`.
@@ -801,7 +801,8 @@ segments, not the classes, limit the result today.
   (class, texels, merge / split / delete statistics);
 - final classes: `final_classes.py` → `classes.json` (`source` radio / sam3 / rule).
 
-**Missing, to be recorded by `online_labels.py` (the votes are only counts today):**
+**Missing, to be recorded by `online_labels.py` (the votes are only counts today)** — both done,
+see §3.20 for the format:
 - an observation log: one row per (keyframe, view, mask, object) with keyframe ID, view name
   (f / l / r / u or fisheye), camera / modality, mask source (SAM2 box prompt, SAM2 discovery, SAM3
   instance + prompt + score), SAM score / stability, mask area and how many of the object's visible
@@ -842,6 +843,108 @@ online (before refinement) 3 / 9, 0.26 / 0.28.
 - GPU: SAM2 + RADIO + SAM3 peak 4.9 GB device-wide; another process on the card (an Ollama server
   loaded 3.8–6 GB during these runs) pushes it over the 7 GB limit, so check the device first.
 
+### 3.20 Back camera, observation log, ID map, merge trace (2026-12-09)
+
+**Back wide-angle camera.** `prototypes/back_keyframes.py` adds back keyframes to a front keyframe
+set:
+- pose: `map_T_odom(t) · odom_T_base_footprint(t) · base_footprint_T_base_link · T_base_back`, with
+  the calibrated extrinsics from `hector_athena_calibration` (`Calibration.MD` §2);
+- the same chain reproduces the recorded front keyframes exactly;
+- edge alignment of the back keyframes: median 2.9 px.
+
+The robot mask is built from the back keyframes themselves, because the static mask only covers the
+image circle and the self-mask tool misses the flippers:
+- robot = pixels whose exposure-normalised brightness stays close to the median image;
+- keyframes where the flippers moved (15 / 288) are dropped;
+- result: 273 back keyframes.
+
+`kf_coarse15_fb` → `textured_export_fb`: texels colored 0.87 vs 0.78 with the front camera alone.
+The labelling handles several cameras: one view-grid cache per intrinsics, one view schedule per
+`frame_id`.
+
+**Benchmark with the back camera** (mean IoU of things, 9 GT objects): it barely changes.
+
+| Run | Online | Refined |
+|---|---|---|
+| front, SAM2 | 0.26 | 0.18 |
+| front + back, SAM2 | 0.26 | 0.20 |
+| front + back, SAM3 | 0.26 | 0.19 |
+
+Doors stay ≤ 0.09 IoU online even with the back camera, which sees them better.
+
+**Observation log** (`online_labels.py`, always on). It writes `observations.npz` with one row per
+(keyframe, view, mask slot, object) and these columns:
+- `kf`, `view`, `cam`, `obj`;
+- `src`: 0 SAM2 box prompt, 1 SAM2 discovery, 2 SAM3 instance;
+- `sam3_cls`: index into `sam3_prompts`, or −1;
+- `score`: SAM score;
+- `mask_px`, `votes` (texels voted), `obj_visible` (visible texels of the object in this view; 0 = new
+  object);
+- `dist`, `cos`, `off_axis`: mean distance, incidence cosine (normal vs ray) and angle to the view
+  axis of the voted texels;
+- `touches_border`: the mask touches the view border or the invalid region.
+
+RADIO crop rows (`crop_*`) record the object, keyframe, view score, class index and similarity.
+`observations.json` holds the name tables (views, cameras, sources, prompts, RADIO classes) and
+the column notes. `state.npz` gains per-texel `min_dist` and `best_cos`. The log adds no measurable
+time (vote 41–45 ms per keyframe), and the benchmark of the run with the log is identical.
+
+The SAM3 front + back run logs 12 952 mask observations (SAM2 prompt 5 868, discovery 1 610, SAM3
+5 474; front camera 5 720, back 7 232) and 3 582 crops:
+- median distance 8.9 m, incidence cosine 0.52;
+- 44 % of the masks touch the view border or the robot mask;
+- 34 % start a new object.
+
+**Doors:** none of the SAM3 door masks reaches a GT door. The five objects with a SAM3 "door"
+majority have no texels inside the GT doors. The GT doors are covered by floor, stairs, wall and
+person objects that never got a door mask, so the doors are lost in the 2D masks or the projection,
+not in the vote. Also, `sam3_share` can exceed 1 (8.1 for one object): votes count the object a mask
+votes for, while the denominator counts the current winner per texel.
+
+**ID map** (`refine_objects.py` → `id_map.json`):
+- `online_to_refined`: per online ID, the composed result of both merge passes;
+- `overlap`, `merge_root`, `split`, `deleted`, `online_max`;
+- `merges`: one entry per merge with step, the two IDs, root / child, classes, sizes, the rule
+  (`same_class` / `covote` / `strong_covote`) and its values (`dcol`, `ndot`, `covote`, `contact`).
+
+With the ID map, the observations of merged objects can be attributed to the refined objects.
+
+**Merge trace** (`gt_bench.py trace <export> <gt.json> <online_dir> <refined_dir>`). Per GT object it
+shows the best online and refined object and replays the merges that grew the refined object.
+Findings:
+- SAM2, front: refinement only loses `sign_red`. RADIO calls it "wall", so a `same_class` merge with
+  the wall follows (boundary color difference 0.055 < 0.06). The street sign: the same.
+- SAM3: the window first merges with the neighbouring window (`same_class`), then with the tree in
+  front of it (co-vote 0.29).
+- SAM2 front + back: three windows merge.
+- Doors, bollard, street sign and tree already fail online: they are part of the facade, and the
+  tree object is 5× too large.
+
+**Thing rules** (`refine_objects.py --thing_rules 1`, the new default):
+- co-votes never merge two things of different classes (occlusion: a tree in front of a window);
+- two things of the same class need a co-vote above `--covote` (neighbouring windows stay separate
+  instances);
+- stuff merges are unchanged.
+
+Mean IoU of things, refined:
+
+| Run | Old rules | Thing rules |
+|---|---|---|
+| front, SAM2 | 0.18 | 0.18 |
+| front, SAM3 | 0.20 | 0.25 (window 0.14 → 0.51) |
+| front + back, SAM2 | 0.20 | 0.23 (window 0.26 → 0.52) |
+| front + back, SAM3 | 0.19 | 0.24 (window 0.14 → 0.54) |
+
+No GT object gets worse and stuff purity is unchanged. Refine runs are not bit-exact: 139 of
+4.6 M texels differ between identical runs (GPU float order).
+
+**Open:**
+- a thing whose class is wrong (sign → "wall") still merges into stuff of that class; merging
+  needs class evidence (e.g. the RADIO similarity margin, or SAM3 votes) or a color / chroma check,
+  but object-mean color does not separate the sign cleanly (chroma rank 3 of 86);
+- doors, bollard and tree are wrong in the online masks; refinement cannot fix that;
+- next: the voting variants of §3.19 on the observation log + ID map.
+
 ## 4. Implementation order
 
 1. **`InstanceLayer` + integrator, no association** (3.1). Feed ground-truth instance images with
@@ -859,10 +962,11 @@ online (before refinement) 3 / 9, 0.26 / 0.28.
 7. **LiDAR cluster fusion rules** (3.5) with an external clustering node; then map-level
    connected-component refinement.
 8. **Prototype track (`tunnel_loop`, §3.18–3.19), before porting to the node:**
-   - observation log in `online_labels.py` and the full online → refined ID map in
-     `refine_objects.py`;
-   - back wide-angle camera in the keyframes (calibrated extrinsics);
-   - check the refinement merges per GT object (`gt_bench.py`), fix the ones that lose objects;
+   - done (§3.20): observation log in `online_labels.py`, the full online → refined ID map in
+     `refine_objects.py`, back wide-angle camera in the keyframes, merge trace per GT object
+     (`gt_bench.py trace`) and the thing-merge rules;
+   - open: class evidence before same-class merges (signs labelled "wall"), doors / tree already
+     wrong online;
    - evidence-based voting variants on the refined objects, scored with `gt_bench.py`;
    - more GT objects (classes), and a second bag once the method is fixed.
 9. **Later:**
