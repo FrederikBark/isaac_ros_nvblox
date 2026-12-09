@@ -945,6 +945,53 @@ No GT object gets worse and stuff purity is unchanged. Refine runs are not bit-e
 - doors, bollard and tree are wrong in the online masks; refinement cannot fix that;
 - next: the voting variants of §3.19 on the observation log + ID map.
 
+### 3.21 SAM3 instances lost in the second vote slot (2026-12-09)
+
+**Cause** (found with the observation log, `gt_bench.py obs`):
+- SAM3 produced 711 door masks, 196 of them in keyframes that see `door_B`, but none reached a GT door;
+- a SAM3 instance only continued an object of its own SAM3 class (the rule against a tree mask taking
+  over the wall behind the foliage), and only the texels' first vote candidate counted;
+- on a door the first candidate is the wall, so every door mask started a new object; that object
+  entered the texels' second slot, the next door mask did not see it there and started yet another
+  object, which pushed the previous one out of the second slot;
+- result: 3 248 objects started by SAM3 masks, 2.7 % survived; 3 993 of 4 350 logged objects were seen
+  only once.
+
+**Fix** (`online_labels.py --sam3_second 1`, new default): a SAM3 instance may also continue an object of
+its class that is the second vote candidate of its texels. Repeated door masks then collect votes in
+one object until it overtakes the wall.
+
+Front + back, SAM3 (mean IoU of things, 9 GT objects):
+
+| | Online | Refined |
+|---|---|---|
+| before | 0.26 (2 found) | 0.23 (2 found) |
+| `--sam3_second` | 0.39 (4 found) | 0.38 (4 found) |
+
+Per object (refined): `door_A` 0.01 → 0.33, `door_C` 0.00 → 0.20, `sign_street` 0.00 → 0.73,
+`sign_red` 0.44 → 0.54. `door_B` stays ~0: its masks now survive but the door is split into several
+objects (seen close up, mostly by the back camera). Window, tree, car and bollard are unchanged.
+Costs: stuff purity 0.92 → 0.87 refined, and SAM3 objects 29 → 107 of 373 (more small person / pole
+objects). Images: `~/bags/tunnel_loop/results/labels_2026-12-09/labels_fb_s3_sec.jpg` (before:
+`labels_2026-12-08/doors_fb_s3_obs.jpg`).
+
+**Other changes:**
+- `sam3_share` could exceed 1: the votes counted the object a mask voted for, the denominator only the
+  texels where the object was the first candidate. The denominator now also counts the texels voted
+  for the object in the view (applies to runs after 2026-12-09; the runs above use the old share).
+- The sign merging into the wall happens only in SAM2-only runs. Their RADIO margins are as small for
+  the sign as for the wall (0.0004–0.03), so there is no class evidence for a merge rule; with SAM3 the
+  sign keeps its own object. No separate rule.
+- `gt_bench.py labels` (objects over the GT views) and `gt_bench.py obs` (observation log per GT
+  object).
+
+**Open:**
+- SAM3 masks as purely geometric segments: associate by overlap regardless of the prompt, keep the
+  prompt only as evidence for the later voting; risk: the tree / wall takeover that the class rule
+  prevents;
+- `door_B` fragments;
+- the voting variants of §3.19 on this run (observation log + `id_map.json` of `fb_s3_sec_ref`).
+
 ## 4. Implementation order
 
 1. **`InstanceLayer` + integrator, no association** (3.1). Feed ground-truth instance images with

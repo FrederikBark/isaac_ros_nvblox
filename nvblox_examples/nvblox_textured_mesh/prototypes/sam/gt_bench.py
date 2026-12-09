@@ -20,6 +20,11 @@ gt_bench.py trace <export_dir> <gt.json> <online_dir> <refined_dir> [--out trace
     the refined object's texels by origin (online object, inside / outside the GT; 0 = filled from unlabelled
     texels); where the GT texels of the online object went; the merges (refine_objects.py id_map.json) that
     built the refined object, with their rule and measurements.
+gt_bench.py labels <export_dir> <gt.json> <label_dir> <out.jpg> [--views door,window]
+    per GT view: textured render | the label dir's objects (SAM3 door majority in red), GT things outlined.
+gt_bench.py obs <export_dir> <gt.json> <online_dir> [--class door]
+    observation log summary (online_labels.py observations.npz) and, per GT thing, the online objects on it
+    and their observations (SAM3 masks of the GT class: count, distance, incidence, views, cameras).
 """
 import json, os, sys
 
@@ -180,8 +185,101 @@ def trace(export, gtf, online, refined, out=""):
         json.dump(res, open(out, "w"), indent=1)
 
 
+def labels_image(export, gtf, ldir, out, views=None, mark=("door", "glass door")):
+    """Per GT view: textured render | objects of a label dir (random colors; objects whose SAM3 majority is in
+    `mark` in red), GT things as white polygons."""
+    import colorsys
+    import label_bake as LB
+    gt = json.load(open(gtf)); E = load_export(export); _, pos, _, _ = LB.texels(export)
+    lab = np.load(f"{ldir}/texel_label.npy")
+    cf = f"{ldir}/classes.json" if os.path.exists(f"{ldir}/classes.json") else f"{ldir}/refined.json"
+    cls = json.load(open(cf))["objects"]
+    red = {int(g) for g, d in cls.items() if d.get("sam3") and max(d["sam3"], key=d["sam3"].get) in mark}
+    rows = []
+    for vn in views or list(gt["views"]):
+        img, dep = render(E, gt["views"][vn])
+        proj, _ = rm.camera(gt["views"][vn]); uv, z = proj(pos)
+        H, W = dep.shape; ok = np.isfinite(uv).all(1)
+        x = np.where(ok, uv[:, 0], -1).astype(int); y = np.where(ok, uv[:, 1], -1).astype(int)
+        ok &= (x >= 0) & (x < W) & (y >= 0) & (y < H)
+        d = np.where(ok, dep[np.clip(y, 0, H - 1), np.clip(x, 0, W - 1)], np.inf)
+        ok &= np.abs(z - d) < 0.03 + 0.01 * z
+        tex = (img * 255).astype(np.uint8); ov = tex.copy()
+        col = np.zeros((H, W, 3), np.uint8); has = np.zeros((H, W), np.uint8)
+        i = np.nonzero(ok & (lab > 0))[0]
+        for g in np.unique(lab[i]):
+            s = i[lab[i] == g]
+            col[y[s], x[s]] = (230, 30, 30) if g in red else \
+                tuple(int(255 * v) for v in colorsys.hsv_to_rgb((g * 0.618034) % 1, 0.6, 0.9))
+            has[y[s], x[s]] = 1
+        col = cv2.dilate(col, np.ones((3, 3), np.uint8)); hb = cv2.dilate(has, np.ones((3, 3), np.uint8)) > 0
+        ov[hb] = (0.35 * ov[hb] + 0.65 * col[hb]).astype(np.uint8)
+        for o in gt["objects"]:
+            if o["view"] == vn and o.get("kind", "thing") == "thing":
+                p = np.array(o["poly"], np.int32)
+                for im in (tex, ov):
+                    cv2.polylines(im, [p], True, (255, 255, 255), 3)
+                    cv2.putText(im, o["name"], tuple(int(v) for v in p[0] + [4, 24]), 0, 0.8, (255, 255, 255), 2)
+        cv2.putText(tex, vn, (10, 40), 0, 1.2, (255, 255, 0), 3)
+        rows.append(np.hstack([tex, ov]))
+    img = cv2.resize(np.vstack(rows), None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
+    cv2.imwrite(out, cv2.cvtColor(img, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 85])
+    print(out, "marked objects", sorted(red))
+
+
+def obs_report(export, gtf, online, cls_filter=""):
+    """Observation log of an online_labels.py run (observations.npz/json): summary, then per GT thing the online
+    objects holding its texels and their observations (SAM3 masks of the GT class: distance, incidence, views)."""
+    z = np.load(f"{online}/observations.npz"); meta = json.load(open(f"{online}/observations.json"))
+    names = {"src": meta["src"], "cam": meta["cameras"], "view": meta["views"]}
+    print(f"{len(z['obj'])} mask observations, {len(z['crop_obj']) if 'crop_obj' in z else 0} crops")
+    for c in ("src", "cam", "view"):
+        u, k = np.unique(z[c], return_counts=True)
+        print(f"  by {c}: " + ", ".join(f"{names[c][i]} {v}" for i, v in zip(u, k)))
+    for c in ("score", "mask_px", "votes", "obj_visible", "dist", "cos", "off_axis"):
+        print(f"  {c:12s} p5/50/95 {np.percentile(z[c].astype(np.float64), [5, 50, 95]).round(2)}")
+    print(f"  touches_border {z['touches_border'].mean():.3f}, new object (obj_visible 0) {(z['obj_visible'] == 0).mean():.3f}")
+    gt, gts = gt_all(export, gtf)
+    lab = np.load(f"{online}/texel_label.npy")
+    cls = json.load(open(f"{online}/classes.json"))["objects"]
+    P3 = meta.get("sam3_prompts", [])
+    for o, tx in gts:
+        if o.get("kind", "thing") != "thing" or (cls_filter and o.get("class") != cls_filter):
+            continue
+        k3 = [i for i, p in enumerate(P3) if o.get("class") and same_class(p, o["class"])]
+        l = lab[tx]
+        ids, cnt = np.unique(l[l > 0], return_counts=True)
+        top = sorted(zip(cnt.tolist(), ids.tolist()), reverse=True)[:4]
+        print(f"== {o['name']} ({len(tx)} GT texels, {100 * (l > 0).mean():.0f} % labelled): " + ", ".join(
+            f"{g}:{cls.get(str(g), {}).get('cls', '-')} {c} (obj {int((lab == g).sum())})" for c, g in top))
+        for c, g in top[:2]:
+            m = z["obj"] == g
+            s3 = m & (z["src"] == 2) & np.isin(z["sam3_cls"], k3)
+            txt = f"   obj {g}: {m.sum()} observations, SAM3 '{o.get('class')}' masks {s3.sum()}"
+            if s3.any():
+                txt += (f" (dist {np.median(z['dist'][s3].astype(float)):.1f} m, cos {np.median(z['cos'][s3].astype(float)):.2f}, "
+                        f"views {sorted(set(names['view'][v] for v in z['view'][s3]))}, "
+                        f"cams {sorted(set(names['cam'][v] for v in z['cam'][s3]))})")
+            print(txt)
+    if cls_filter:
+        print(f"objects with a SAM3 '{cls_filter}' majority:")
+        for g, d in cls.items():
+            s3 = d.get("sam3", {})
+            if s3 and same_class(max(s3, key=s3.get), cls_filter):
+                m = np.nonzero(lab == int(g))[0]
+                ins = {o["name"]: int(np.isin(m, tx).sum()) for o, tx in gts if o.get("class") == cls_filter}
+                print(f"  {g}: {d['cls']} {len(m)} texels, sam3 {s3}, share {d.get('sam3_share')}, texels in GT {ins}")
+
+
 def main():
     cmd = sys.argv[1]
+    if cmd == "labels":
+        views = sys.argv[sys.argv.index("--views") + 1].split(",") if "--views" in sys.argv else None
+        labels_image(*sys.argv[2:6], views=views)
+        return
+    if cmd == "obs":
+        obs_report(*sys.argv[2:5], cls_filter=sys.argv[sys.argv.index("--class") + 1] if "--class" in sys.argv else "")
+        return
     if cmd == "trace":
         trace(*sys.argv[2:6], out=sys.argv[sys.argv.index("--out") + 1] if "--out" in sys.argv else "")
         return

@@ -106,6 +106,9 @@ def main():
                     "for their object's class (overrides RADIO)")
     ap.add_argument("--sam3_views", default="", help="views with SAM3 (names of --persp, default: all)")
     ap.add_argument("--sam3_every", type=int, default=1, help="SAM3 on every n-th use of a view")
+    ap.add_argument("--sam3_second", type=int, default=1,
+                    help="SAM3 instances also continue an object of their class that is the second vote candidate "
+                         "of the texels (a door inside a wall object: otherwise every door mask starts a new object)")
     ap.add_argument("--sam3_threshold", type=float, default=0.6)
     ap.add_argument("--sam3_grow_px", type=int, default=2, help="SAM2 prompt masks of objects with SAM3 votes are "
                     "clipped to their footprint dilated by this (instead of --grow_px): only SAM3 instances extend them")
@@ -439,8 +442,14 @@ def main():
                     oc_ = olut[cur]
                     g_d, next_id = LB.associate(torch.where(kl < 0, l_d, 0), torch.where(oc_ < 0, cur, 0), next_id,
                                                 a.iou, a.min_texels, stats)
+                    if a.sam3_second:
+                        cur2 = torch.where(w2[vv_] >= 1, id2[vv_], 0).long()
+                        oc2_ = olut[cur2]
                     for k_ in torch.unique(kl[kl >= 0]).tolist():
-                        g_k, next_id = LB.associate(torch.where(kl == k_, l_d, 0), torch.where(oc_ == k_, cur, 0),
+                        cand = torch.where(oc_ == k_, cur, 0)
+                        if a.sam3_second:
+                            cand = torch.where((cand == 0) & (oc2_ == k_), cur2, cand)
+                        g_k, next_id = LB.associate(torch.where(kl == k_, l_d, 0), cand,
                                                     next_id, a.iou, a.min_texels, stats)
                         g_d = torch.where(kl == k_, g_k, g_d)
                 else:
@@ -502,7 +511,9 @@ def main():
                         d_ = s3_votes.setdefault(p_ // K_, {})
                         d_[p_ % K_] = d_.get(p_ % K_, 0) + c_
                 # visible texel-views per object in this SAM3 view (the denominator of the class share)
-                og = torch.where((w1[vv_] >= 1) & (w1[vv_] > w2[vv_]), id1[vv_], 0).long()
+                # (texels voted for an object in this view count for it even if it is not their first candidate:
+                # otherwise the share of a new object in the second slot exceeds 1)
+                og = torch.where(mm, g_of, torch.where((w1[vv_] >= 1) & (w1[vv_] > w2[vv_]), id1[vv_], 0)).long()
                 gs_, gc_ = torch.unique(og[og > 0], return_counts=True)
                 for g_, c_ in zip(gs_.tolist(), gc_.tolist()):
                     s3_seen[g_] = s3_seen.get(g_, 0) + c_
